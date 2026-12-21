@@ -8,6 +8,8 @@
 
 三个级别都使用同一种开关显示当前生效状态。工作区与对话级拨动开关会在本层写入显式开启或关闭；未写入显式值前跟随上一级，写入后由本层决定。把工作区或对话的开关拨回与上一级相同的值时，会自动清除本层覆盖，来源重新显示为上一级（单项下不显示继承／恢复继承按钮）。全局是默认值。最终结果按「对话显式 → 工作区显式 → 全局默认」解析，父级修改不会改写子级显式设置。
 
+0.3.x 起，三个控制面板中的每个 Skill／MCP 都使用独立的半透明卡片。点击卡片正文可查看详情：Skill 的 `SKILL.md` 按安全 Markdown 渲染，MCP 展示脱敏后的状态与配置摘要。满足条件的来源可进入 DSH 内的大尺寸编辑窗，Skill 提供源码与实时预览，MCP 提供受支持字段与实时摘要。**开关仍只修改可用性；内容／配置只有在编辑窗显式点击保存才改变。**
+
 ## 安装与本机构建
 
 ```bash
@@ -33,9 +35,19 @@ pnpm run build
 
 - 三态策略文档、修订号比较、原子写入、冲突错误：`src/core.js`。
 - Skill：本地文件来源（`~/.dsh/skills`、`~/.agents/skills`、项目 `.dsh/skills`、项目 `.agents/skills`）的 provider 覆盖；关闭时模型目录与 `/` 技能菜单都不再提供它，不修改 `SKILL.md`。只在每个 live Agent 的技能层注册影子 provider；允许的 Skill 不返回影子，因此不改变原来源胜出者。
+- Skill 目录更新改为 **surface replace**：会话中切换 Skill 时，新的完整目录会原位替换上一个可见目录节点，而不是作为新消息追加；模型请求里始终只有一份最新目录，append-only 历史日志仍保留所有旧事件。若 DSH 的 surface API 不可用或替换失败，自动回退到 DSH 原来的追加行为。
 - MCP：识别 connectors 管理的 Profile MCP 行；用 `tools.restrict()` 加执行前 guard 控制**直连工具**的可见性。需要连接器服务可用且 `servers.available` 为真；来源 ID 或服务名有歧义时只读。
+- 性能：MCP 刷新使用 dirty + 单飞合并，并抑制自身 `restrict()`/广播导致的 `tools/change` 回灌；Skill 影子 provider 在隐藏集合为空时直接返回，不扫描磁盘；扫描只读 frontmatter（大文件最多先读 64 KiB，`get()` 时才读完整正文）；纯 Skill 决策不再触发 MCP 刷新或等待它。
+- `/` 菜单的隐藏名单改用轻量 `hidden-skills` 接口：只计算本地可控 Skill 的名称，不再拉取完整 inventory（不含官方 Skill 列表、描述、计数与 MCP 目录）。隐藏 Skill 不再广播 `plugin-manager/changed`，仅在 Skill 可能重新可见（开启/恢复继承）时广播以清 `/` 缓存；同浏览器其它标签页通过 localStorage 同步失效。
+- 策略读取采用「上一份有效快照」降级：进程内已有有效文档时，后续损坏或瞬时读取失败继续按旧快照执行，界面显示「降级、暂时只读」，禁止写入；无有效快照时仍 fail-closed。显式重置或读取恢复后退出降级。全局/工作区层降级时，读取它的下层作用域也只读并提示到对应作用域修复。
+- 策略计数 `counts()` 一次遍历预聚合；清单/决策按需只构建 Skill 或 MCP 一侧，清除继承值（`value: null`）时跳过能力清单校验；长列表行使用 `content-visibility: auto` 减少离屏渲染。
 - 工作区菜单末尾带分隔线与图标的「能力管理」入口；对话「…」菜单（会话行与会话页头）中的「能力管理」入口；原版模式选择后的「能力管理」入口（图标＋文字，不使用胶囊）；全局「能力管理」整页。
 - 工作区与对话的能力面板都使用屏幕居中的模态窗口；面板内三级统一使用开关。
+- 三个控制面板统一为半透明卡片网格；点击卡片打开详情，开关与卡片正文是并列控件。Skill 详情显示渲染后的 Markdown 正文；MCP 详情显示连接器行状态、运行时状态和脱敏配置摘要。
+- DSH 内大尺寸编辑窗：Skill 可编辑本地 `SKILL.md` 原文（保留 BOM／行尾、不改规范名、不重新序列化 YAML），源码输入后客户端安全渲染实时预览；保存使用 SHA-256 比较并拒绝覆盖外部变更。全局页有多个同名本地文件时必须先选目标。
+- Skill 编辑窗显示当前已保存文件的本地路径，可一键复制路径、用系统默认应用打开文件，或调用 Host `desktopFiles` 在系统文件管理器中显示该文件（Windows 文件资源管理器／macOS 访达）。这些操作始终由 Host 重新解析目标 ID 后执行，不接受浏览器提交的路径；外部打开的是磁盘上已保存的版本，不包含未保存草稿。桌面服务不可用时隐藏打开按钮，复制路径仍可用。
+- MCP 配置编辑通过 DSH `connectors.saveServer`：只开放当前传输的自由文本子集，服务名／传输／认证／秘密值只读，保留凭据引用；本地 `stdio` 命令保存前必须确认“以用户权限在沙箱外运行”，保存使用打开时的 revision，失败后以权威列表刷新状态。
+- 详情与编辑接口：`GET detail`、`POST skill-content`、`POST mcp-config`；详情按需读取，列表不携带正文或 MCP 配置原值。
 - 所有设置面板都有「隐藏只读」开关，隐藏所有只读项；该偏好通过 localStorage 在同页三个面板与多个标签页间同步。
 - 中文界面、浅色/深色主题 token、键盘可操作的统一开关。
 - 测试：`node --test tests/*.test.mjs`。
@@ -44,10 +56,10 @@ pnpm run build
 
 - **MCP 是有限模式**。DSH 0.3.0-rc.4 没有向第三方提供按 Agent 作用域隐藏 MCP 的官方接口；`tools.restrict()` 不影响 on-demand 加载到 Agent 自有作用域的工具，`mcp-resources` 的共享资源工具、服务器名提示和 MCP instructions 也不能由 `restrict()` 完整移除。界面会明确标出「部分生效」。隐藏不会停止 MCP 服务，也不会撤销授权。
 - **Skill 只覆盖本地文件来源**。内置、运行时注册、preset 注入且没有本地文件路径来源的 Skill 是只读项，不能在本插件中开/关。`skill:<name>` 是所有同名候选的共享逻辑键；不同工作区的同名本地 Skill 会共用全局默认。
-- **`/` 菜单使用兼容过滤器**。能力管理包装当前 `/skill` 输入源（这是 DSH 的内部源表）以过滤隐藏名称；Host 的 provider 影子与 `/` 过滤同时生效。策略改变时 Host 会发出 `plugin-manager/changed`（`dsh-client-ui-skill` 用它清空按 Session 的目录缓存），使恢复开启的 Skill 能重新出现在 `/` 菜单。如果上游源结构或缓存事件改变，模型目录仍由 Host 路径保护，但 `/` 菜单可能需要上游提供正式的失效通道。
-- 不修改 Skill 文件、不修改 MCP 配置/凭据、不启停 MCP 进程、不安装/卸载插件。
+- **`/` 菜单使用兼容过滤器**。能力管理包装当前 `/skill` 输入源（这是 DSH 的内部源表）以过滤隐藏名称；Host 的 provider 影子与 `/` 过滤同时生效。隐藏时只靠过滤器即可从已缓存的 `/` 列表中移除；恢复开启/继承时 Host 仍会发出 `plugin-manager/changed`（`dsh-client-ui-skill` 用它清空按 Session 的目录缓存），使 Skill 重新出现在 `/` 菜单。如果上游源结构或缓存事件改变，模型目录仍由 Host 路径保护，但 `/` 菜单可能需要上游提供正式的失效通道。
+- 可用性开关不修改 Skill 文件、MCP 配置/凭据，也不启停 MCP 进程；只有编辑窗的显式保存会修改 Skill 原文或受支持的 MCP 配置字段。本版本不新增／删除 MCP 服务、不编辑认证方式和凭据，不安装/卸载插件。
 - `mcpManager` 只治理全局平面；本版本不接入静态 `dsh-mcp-client` 行或 preset 作用域 MCP。没有稳定身份的运行期 MCP 只读。
-- 损坏的策略文档不会静默当作继承：运行时会 fail-closed，清单接口返回错误，界面提供「重置本作用域策略」恢复入口。当前没有“沿用上一份有效快照”的降级模式，也不支持一次修复祖先层级的损坏。
+- 损坏的策略文档不会静默当作继承：冷启动没有有效快照时 fail-closed，清单接口返回错误，界面提供「重置本作用域策略」恢复入口；已有有效快照时进入降级只读并沿用旧值。祖先层损坏只能在其所属作用域重置，下层只提示不代为修复。
 - 不包含批量开关、恢复/清理孤立策略、用量统计、内容审计或策略导入导出。
 
 ## 工作原理
@@ -63,15 +75,32 @@ $DSH_HOME/capability-manager/<profile>/v1/
 
 每个文档有 `version`、`revision` 和 `entries`；缺失条目表示继承（全局缺失表示默认开）。每个 Agent 的 Skill 层注册一个只返回隐藏本地 Skill 的 provider；每次 MCP 刷新只对能唯一归属的直连工具安装 `restrict`/guard。Agent 创建、销毁、工具变更、MCP 状态变更和策略写入都会触发刷新。
 
+### Skill 目录更新与上下文
+
+`dsh-tool-skill` 在目录变化时通过 `agent/pre-step` 返回一份完整的替换目录。DSH 原来的做法是把它作为新的 user 消息 append 到会话，旧目录仍留在模型上下文里，因此会话中途反复切换 Skill 会累积 token。
+
+本插件在 `agent/pre-step` 最外层拦截这份更新（`src/catalog.js`）：找到当前可见的上一个 `skill-catalog` 节点后，用 `session.append('user/message', newCatalog, { surfaceOp: { op: 'replace', startSeq: oldSeq, endSeq: oldSeq }, sourceEventSeqs: [oldSeq] })` 原位替换，并把更新消息从 decision 中移除，避免被追加第二次。这样：
+
+- 模型每次请求只看到最新一份目录，切换 N 次不会再累积 N 份；
+- 旧目录事件仍在 append-only 日志和用户可见历史中，满足设计 C-05「不改写历史」；
+- 首次发布、找不到旧目录（例如压缩后）、surface API 缺失、步骤已取消或追加失败时，保持原 decision 不变，回退到 DSH 的追加行为。
+
+这属于 DSH 0.3.0-rc.4 的兼容层：只修改本插件，不改动 DSH 安装包。若后续 DSH 版本的消息结构或 surface API 发生变化，会自动回退到原来的追加行为。
+
 HTTP 接口位于 `/api/capability-manager/`：
 
 - `GET inventory?kind=global|workspace|session&id=…`
+- `GET hidden-skills?kind=session&id=…`（返回 `{ names }`，供 `/` 过滤使用的轻量接口）
 - `POST decision`，要求 `x-dsh-capability-manager: 1` 和期望修订号
 - `POST reset`，只允许重置损坏的本作用域策略文档，并要求同一个自定义请求头
+- `GET detail?kind=…&capabilityKey=…[&targetId=…][&forEdit=1]`，按需读取 Skill／MCP 详情（`forEdit` 仅 MCP 使用）
+- `POST skill-content`，显式保存 Skill 原文；要求目标 ID、SHA-256 与内容
+- `POST mcp-config`，显式保存 connectors MCP 的受支持字段；要求打开时的 expectedRevision
+- `POST open-location`，由 Host 重新解析 Skill 目标后用 `desktopFiles` 打开文件或在文件管理器中显示（`action: open | reveal`）
 - `GET health`
 
 路由使用 DSH 的 `required` 认证策略，不开放匿名入口。
 
 ## 设计文档
 
-完整设计见 [能力管理设计文档](docs/能力管理-Skill与MCP三级可用性设计.md)。
+当前实现对应的设计见 [能力管理设计文档 v2.0](docs/能力管理-Skill与MCP三级可用性设计-v2.0.md)；旧版 [v1.1 设计文档](docs/能力管理-Skill与MCP三级可用性设计.md) 保留为历史依据。

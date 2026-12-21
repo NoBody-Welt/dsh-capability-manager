@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Capability manager",
-    "description": "Manage Skill and MCP availability at global, workspace and conversation levels. Skills are controlled for local file sources only; MCP currently controls direct tools only (on-demand catalogs, resources and server instructions are not covered)."
+    "description": "Manage Skill and MCP availability at global, workspace and conversation levels with cards, view rendered details, and edit local Skills and supported MCP configuration in a dedicated editor. Skills are controlled for local file sources only; MCP currently controls direct tools only (on-demand catalogs, resources and server instructions are not covered)."
   }
 }

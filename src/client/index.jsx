@@ -1,4 +1,14 @@
 import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import {
+  V2_CSS,
+  V2Page,
+  V2OverlayHost,
+  V2ConversationButton,
+  openOverlay as openV2Overlay,
+  closeOverlay as closeV2Overlay,
+  subscribeOverlay as subscribeV2Overlay,
+  getOverlaySnapshot as getV2Snapshot,
+} from './v2.jsx'
 
 export const inject = ['slots', 'contextMenus', 'inputTriggers']
 
@@ -8,8 +18,11 @@ const MENU_END_ORDER = 1_000_000
 const API_ROOT = 'api/capability-manager'
 const HIDE_READONLY_KEY = 'dsh-capability-manager.hideReadOnly'
 const LEGACY_HIDE_READONLY_KEY = 'dsh-capability-center.hideReadOnly'
+const POLICY_EPOCH_KEY = 'dsh-capability-manager.policyEpoch'
+const POLICY_EVENT = 'dsh-capability-manager:policy'
 
 let overlayState = null
+let overlayCloseGuard = null
 const overlayListeners = new Set()
 
 function emitOverlay() {
@@ -17,22 +30,23 @@ function emitOverlay() {
 }
 
 function openOverlay(next) {
-  overlayState = next
-  emitOverlay()
+  openV2Overlay(next)
 }
 
-function closeOverlay() {
-  overlayState = null
-  emitOverlay()
+function setOverlayCloseGuard(guard) {
+  overlayCloseGuard = guard
+}
+
+function closeOverlay(force = false) {
+  return closeV2Overlay(force)
 }
 
 function subscribeOverlay(listener) {
-  overlayListeners.add(listener)
-  return () => overlayListeners.delete(listener)
+  return subscribeV2Overlay(listener)
 }
 
 function getOverlaySnapshot() {
-  return overlayState
+  return getV2Snapshot()
 }
 
 const hideReadOnlyListeners = new Set()
@@ -94,6 +108,14 @@ function bumpPolicyEpoch() {
   slashHiddenCache.clear()
 }
 
+function broadcastPolicyChange() {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(POLICY_EPOCH_KEY, `${Date.now()}:${Math.random()}`)
+    }
+  } catch {}
+}
+
 async function apiRequest(path, options = {}) {
   const headers = { ...(options.headers ?? {}) }
   if (options.method === 'POST') {
@@ -145,17 +167,35 @@ async function submitDecision(kind, id, capabilityKey, value, expectedRevision) 
   return apiRequest('decision', { method: 'POST', body: payload })
 }
 
+async function fetchDetail(kind, id, capabilityKey, targetId, forEdit = false) {
+  const params = new URLSearchParams({ kind, capabilityKey })
+  if (typeof id === 'string' && id !== '') params.set('id', id)
+  if (typeof targetId === 'string' && targetId !== '') params.set('targetId', targetId)
+  if (forEdit) params.set('forEdit', '1')
+  return apiRequest(`detail?${params.toString()}`)
+}
+
+async function saveSkillContent(kind, id, capabilityKey, targetId, expectedSha256, content) {
+  const payload = { kind, capabilityKey, targetId, expectedSha256, content }
+  if (kind !== 'global') payload.id = id
+  return apiRequest('skill-content', { method: 'POST', body: payload })
+}
+
+async function saveMcpConfig(kind, id, capabilityKey, expectedRevision, fields) {
+  const payload = { kind, capabilityKey, expectedRevision, fields }
+  if (kind !== 'global') payload.id = id
+  return apiRequest('mcp-config', { method: 'POST', body: payload })
+}
+
 async function hiddenSkillsForSession(sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return new Set()
   const now = Date.now()
   const cached = slashHiddenCache.get(sessionId)
   if (cached && cached.epoch === policyEpoch && now - cached.at < 3000) return cached.hidden
-  const data = await fetchInventory('session', sessionId)
-  const hidden = new Set(
-    data.items
-      .filter(item => item.kind === 'skill' && item.controllable === true && item.effective === false)
-      .map(item => item.name),
-  )
+  // Lightweight endpoint: hidden local Skill names only. The full inventory
+  // (official Skill listings, MCP catalog, policy counts) is not needed here.
+  const data = await apiRequest(`hidden-skills?${inventoryQuery('session', sessionId)}`)
+  const hidden = new Set(Array.isArray(data.names) ? data.names : [])
   const previous = lastHiddenBySession.get(sessionId)
   slashHiddenCache.set(sessionId, { epoch: policyEpoch, at: Date.now(), hidden })
   lastHiddenBySession.set(sessionId, hidden)
@@ -283,7 +323,7 @@ const CSS = `
 .dsh-cm-section { margin-top:16px; }
 .dsh-cm-section-title { display:flex; align-items:center; gap:7px; margin:0 0 2px; font-size:12px; font-weight:600; color:var(--dsw-alias-label-secondary); letter-spacing:.01em; }
 .dsh-cm-count { display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; border-radius:9px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); font-size:11px; font-weight:500; letter-spacing:0; }
-.dsh-cm-row { display:flex; align-items:flex-start; gap:12px; padding:11px 0; border-top:1px solid var(--dsw-alias-border-l1); }
+.dsh-cm-row { display:flex; align-items:flex-start; gap:12px; padding:11px 0; border-top:1px solid var(--dsw-alias-border-l1); content-visibility:auto; contain-intrinsic-size:auto 84px; }
 .dsh-cm-row.is-skill .dsh-cm-name { font-size:15px; line-height:1.4; font-weight:600; letter-spacing:-.005em; }
 .dsh-cm-glyph { flex:none; display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; border:0; border-radius:8px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); font-size:11px; font-weight:600; letter-spacing:.02em; }
 .dsh-cm-glyph.is-skill, .dsh-cm-glyph.is-mcp { color:var(--dsw-alias-label-secondary); }
@@ -487,6 +527,7 @@ function ScopePanel({ kind, id, heading = '能力管理', onClose, compact = fal
     try {
       await submitDecision(kind, id, item.key, value, data.scope.revision)
       bumpPolicyEpoch()
+      broadcastPolicyChange()
       await load(true)
     } catch (nextError) {
       setMutationError(nextError instanceof Error ? nextError.message : String(nextError))
@@ -506,6 +547,7 @@ function ScopePanel({ kind, id, heading = '能力管理', onClose, compact = fal
         body: { kind, ...(kind === 'global' ? {} : { id }) },
       })
       bumpPolicyEpoch()
+      broadcastPolicyChange()
       await load()
     } catch (nextError) {
       setError(nextError)
@@ -553,6 +595,11 @@ function ScopePanel({ kind, id, heading = '能力管理', onClose, compact = fal
         : '只影响本对话，不改变工作区或全局'
   const hasPartialMcp = data.items.some(item => item.kind === 'mcp' && item.enforcement === 'partial')
   const hasReadOnly = !hideReadOnly && data.items.some(item => item.controllable !== true)
+  const ownPolicyScope = kind === 'global' ? 'global' : kind === 'workspace' ? 'workspace' : 'conversation'
+  const canResetDegraded = data.scope.degraded === true
+    && data.scope.degradedCode === 'policy-corrupt'
+    && data.scope.degradedScope === ownPolicyScope
+    && data.scope.readOnly !== true
   const shown = items
 
   return (
@@ -565,6 +612,25 @@ function ScopePanel({ kind, id, heading = '能力管理', onClose, compact = fal
         {onClose ? <button type="button" className="dsh-cm-close" onClick={onClose}>关闭</button> : null}
       </div>
       {data.scope.readOnly ? <div className="dsh-cm-notice">当前视图跟随父对话；这里只显示实际生效结果，不能单独修改。</div> : null}
+      {data.scope.degraded ? (
+        <div className="dsh-cm-notice is-error" role="alert">
+          {data.scope.degradedCode === 'policy-corrupt'
+            ? canResetDegraded
+              ? '策略文件损坏：已沿用上一份有效设置，本作用域暂时只读。'
+              : '上层策略文件损坏：已沿用上一份有效设置，暂时只读；请到对应作用域的「能力管理」中修复。'
+            : '策略读取失败：已沿用上一份有效设置，本作用域暂时只读；读取恢复后会自动解除。'}
+          {canResetDegraded
+            ? (
+              <button
+                type="button"
+                className="dsh-cm-btn"
+                style={{ marginLeft: 8 }}
+                onClick={() => { void resetPolicy() }}
+              >重置本作用域策略</button>
+            )
+            : null}
+        </div>
+      ) : null}
       {hasPartialMcp ? <div className="dsh-cm-notice is-warn">MCP 当前为有限模式：只控制直连工具的模型可见性；按需加载目录、资源与服务器说明尚未覆盖。</div> : null}
       {hasReadOnly ? <div className="dsh-cm-notice">带「只读」的项暂时无法被本版本安全控制，不显示可操作开关。</div> : null}
       <div className="dsh-cm-toolbar">
@@ -614,72 +680,15 @@ function ScopePanel({ kind, id, heading = '能力管理', onClose, compact = fal
 }
 
 function CapabilityManagerPage() {
-  return (
-    <div className="dsh-cm-page">
-      <div className="dsh-cm-page-inner">
-        <ScopePanel kind="global" heading="能力管理" />
-      </div>
-    </div>
-  )
+  return <V2Page />
 }
 
 function OverlayHost() {
-  const state = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot, getOverlaySnapshot)
-  useEffect(() => {
-    if (!state) return undefined
-    const onKey = event => {
-      if (event.key === 'Escape') closeOverlay()
-    }
-    const onResize = () => closeOverlay()
-    window.addEventListener('keydown', onKey)
-    window.addEventListener('resize', onResize)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('resize', onResize)
-    }
-  }, [state])
-  if (!state) return null
-  const onLayerMouseDown = event => {
-    if (event.target === event.currentTarget) closeOverlay()
-  }
-  const heading = state.kind === 'workspace' ? '工作区能力管理' : '本对话能力管理'
-  return (
-    <div className="dsh-cm-modal-layer" onMouseDown={onLayerMouseDown}>
-      <div className="dsh-cm-modal" role="dialog" aria-modal="true" aria-label={heading}>
-        <ScopePanel kind={state.kind} id={state.id} heading={heading} onClose={closeOverlay} compact />
-      </div>
-    </div>
-  )
+  return <V2OverlayHost />
 }
 
 function ConversationCapabilityButton({ sessionId }) {
-  const state = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot, getOverlaySnapshot)
-  const active = state?.kind === 'session' && state.id === sessionId
-  useEffect(() => () => {
-    const current = getOverlaySnapshot()
-    if (current?.kind === 'session' && current.id === sessionId) closeOverlay()
-  }, [sessionId])
-  const onClick = () => {
-    if (active) {
-      closeOverlay()
-      return
-    }
-    openOverlay({ kind: 'session', id: sessionId })
-  }
-  return (
-    <button
-      type="button"
-      className="dsh-cm-entry"
-      aria-haspopup="dialog"
-      aria-expanded={active}
-      aria-label="打开本对话能力管理"
-      title="打开本对话能力管理"
-      onClick={onClick}
-    >
-      <span className="dsh-cm-entry-icon" aria-hidden="true"><CapabilityManagerIcon size={16} /></span>
-      <span>能力管理</span>
-    </button>
-  )
+  return <V2ConversationButton sessionId={sessionId} />
 }
 
 export function apply(ctx) {
@@ -687,7 +696,7 @@ export function apply(ctx) {
     if (typeof document === 'undefined') return () => {}
     const style = document.createElement('style')
     style.dataset.dshCapabilityManagerStyle = 'true'
-    style.textContent = CSS
+    style.textContent = V2_CSS
     document.head.appendChild(style)
     return () => style.remove()
   }, 'capability-manager: styles')
@@ -773,13 +782,22 @@ export function apply(ctx) {
   ctx.effect(() => {
     if (typeof window === 'undefined') return () => {}
     const onStorage = event => {
+      if (event.key === POLICY_EPOCH_KEY) {
+        bumpPolicyEpoch()
+        return
+      }
       if (event.key !== HIDE_READONLY_KEY) return
       hideReadOnlyPreference = event.newValue === '1'
       for (const listener of [...hideReadOnlyListeners]) listener()
     }
     window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
-  }, 'capability-manager: hide readonly preference sync')
+    const onPolicy = () => bumpPolicyEpoch()
+    window.addEventListener(POLICY_EVENT, onPolicy)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener(POLICY_EVENT, onPolicy)
+    }
+  }, 'capability-manager: local preference and policy sync')
 
   ctx.effect(() => setupSlashFilter(ctx), 'capability-manager: slash menu filter')
 

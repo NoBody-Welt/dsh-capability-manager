@@ -1,7 +1,9 @@
 import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
-import { load as loadYaml } from 'js-yaml'
+import { dirname, join, resolve } from 'node:path'
+import { MAX_SKILL_BYTES, parseSkillText, stripBom } from './skill-format.js'
+
+export { parseSkillText } from './skill-format.js'
 
 export const SKILL_RANKS = Object.freeze({
   'project-dsh': 100,
@@ -10,8 +12,27 @@ export const SKILL_RANKS = Object.freeze({
   'user-agents': 500,
 })
 
-const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
-const MAX_SKILL_BYTES = 1024 * 1024
+export function skillSourceLabel(source, provider) {
+  switch (source) {
+    case 'project-dsh': return '项目 .dsh/skills'
+    case 'project-agents': return '项目 .agents/skills'
+    case 'user-dsh': return '用户 ~/.dsh/skills'
+    case 'user-agents': return '用户 ~/.agents/skills'
+    case 'bundled': return '内置 Skill'
+    case 'custom': return '自定义来源'
+    default: return provider ? `${source ?? '来源'} · ${provider}` : 'Skill 来源'
+  }
+}
+
+/** Metadata scans only need the YAML frontmatter; bodies are read on demand by get(). */
+const FRONTMATTER_PROBE_BYTES = 64 * 1024
+
+function throwIfAborted(signal) {
+  if (signal?.aborted !== true) return
+  const error = new Error('skill scan aborted')
+  error.name = 'AbortError'
+  throw error
+}
 
 function defaultHome() {
   return process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -98,87 +119,28 @@ export async function scanRoot(base) {
   return entries
 }
 
-function frontmatterBoolean(record, key) {
-  if (!Object.hasOwn(record, key)) return undefined
-  const value = record[key]
-  if (typeof value === 'boolean') return value
-  if (value === 1 || value === '1') return true
-  if (value === 0 || value === '0') return false
-  if (typeof value === 'string') {
-    const lowered = value.toLowerCase()
-    if (['true', 'yes', 'on'].includes(lowered)) return true
-    if (['false', 'no', 'off'].includes(lowered)) return false
-  }
-  throw new TypeError(`frontmatter field "${key}" must be a boolean`)
-}
-
-/**
- * Parse the frontmatter fields consumed by availability policy. This is
- * intentionally limited to the official Skill fields; malformed entries are
- * skipped (the official provider remains the source of truth for validity).
- */
-export function parseSkillText(text) {
-  const match = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n([\s\S]*))?$/.exec(text)
-  if (!match) return { error: 'missing YAML frontmatter' }
-  let record
-  try {
-    record = loadYaml(match[1])
-  } catch (error) {
-    return { error: `invalid YAML frontmatter: ${error instanceof Error ? error.message : String(error)}` }
-  }
-  if (typeof record !== 'object' || record === null || Array.isArray(record)) {
-    return { error: 'frontmatter must be a mapping' }
-  }
-  const name = typeof record.name === 'string' ? record.name.trim() : ''
-  if (!SKILL_NAME.test(name)) return { error: 'invalid or missing skill name' }
-  const description = typeof record.description === 'string' ? record.description.trim() : ''
-  if (description === '') return { error: 'frontmatter requires a description' }
-  if (Object.hasOwn(record, 'disableModelInvocation') || Object.hasOwn(record, 'modelInvocable') || Object.hasOwn(record, 'userInvocable')) {
-    return { error: 'unsupported invocation field spelling' }
-  }
-  let disableModel
-  let userInvocable
-  try {
-    disableModel = frontmatterBoolean(record, 'disable-model-invocation')
-    userInvocable = frontmatterBoolean(record, 'user-invocable')
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) }
-  }
-  const whenToUse = typeof record.whenToUse === 'string' && record.whenToUse.trim() !== ''
-    ? record.whenToUse.trim()
-    : typeof record['when-to-use'] === 'string' && record['when-to-use'].trim() !== ''
-      ? record['when-to-use'].trim()
-      : undefined
-  return {
-    value: {
-      name,
-      description,
-      ...(whenToUse !== undefined ? { whenToUse } : {}),
-      invocation: { modelInvocable: disableModel !== true, userInvocable: userInvocable !== false },
-      content: (match[2] ?? '').trim(),
-    },
-  }
-}
-
 /**
  * Scan user roots and, when cwd is supplied, the nearest project roots.
  * Results are sorted deterministically and only include skills our provider
  * can reproduce faithfully.
  */
 export async function scanSkills(options = {}) {
+  throwIfAborted(options.signal)
   const roots = await getSkillRoots(options)
   const skills = []
   for (const root of roots) {
+    throwIfAborted(options.signal)
     for (const entry of await scanRoot(root.base)) {
+      throwIfAborted(options.signal)
       let text
       try {
         const info = await fs.stat(entry.path)
         if (!info.isFile() || info.size > MAX_SKILL_BYTES) continue
-        text = await fs.readFile(entry.path, 'utf8')
+        text = await readSkillMetadataText(entry.path, info.size)
       } catch {
         continue
       }
-      const parsed = parseSkillText(text)
+      const parsed = parseSkillText(stripBom(text))
       if (!('value' in parsed)) continue
       skills.push({
         ...parsed.value,
@@ -191,6 +153,29 @@ export async function scanSkills(options = {}) {
     }
   }
   return skills.sort((a, b) => (a.name === b.name ? a.rank - b.rank || a.path.localeCompare(b.path) : a.name.localeCompare(b.name)))
+}
+
+/**
+ * Read enough of a Skill file for metadata discovery. Large files only need
+ * their frontmatter; a probe that cannot find the closing delimiter within the
+ * probe window falls back to the full read so valid large frontmatter is not
+ * lost. The returned text may have a truncated body, which discovery ignores.
+ */
+async function readSkillMetadataText(path, size) {
+  if (size <= FRONTMATTER_PROBE_BYTES) return fs.readFile(path, 'utf8')
+  let handle
+  try {
+    handle = await fs.open(path, 'r')
+    const buffer = Buffer.alloc(FRONTMATTER_PROBE_BYTES)
+    const { bytesRead } = await handle.read(buffer, 0, FRONTMATTER_PROBE_BYTES, 0)
+    const head = buffer.toString('utf8', 0, bytesRead)
+    if (/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/.test(head)) return head
+  } catch {
+    // Fall through to the full read, whose error is handled by scanSkills.
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+  return fs.readFile(path, 'utf8')
 }
 
 /** Pick the source winner for every logical Skill name. */
@@ -240,20 +225,37 @@ export class GateSkillProvider {
   }
 
   async list(options = {}) {
+    throwIfAborted(options.signal)
     const cwd = options.cwd ?? this.boundCwd
-    const scanned = await this.scan({ home: this.home, agentsHome: this.agentsHome, cwd })
-    const winners = pickWinningSkills(scanned)
-    let hidden
+    let hiddenNames
     try {
-      hidden = await this.getHiddenNames({ cwd })
+      hiddenNames = await this.getHiddenNames({
+        cwd,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
     } catch (error) {
       // A corrupt policy must not become an implicit inherit. Conservatively
       // shadow every file-backed Skill in this agent's layer until repaired.
       this.logger.warn?.('[capability-manager] policy read failed; hiding locally backed Skills in this scope', error)
-      hidden = new Set(winners.keys())
+      hiddenNames = undefined
     }
-    const names = hidden instanceof Set ? hidden : new Set(hidden ?? [])
-    return [...winners.values()].filter(skill => names.has(skill.name)).map(toCandidate)
+    throwIfAborted(options.signal)
+    const names = hiddenNames === undefined
+      ? undefined
+      : hiddenNames instanceof Set ? hiddenNames : new Set(hiddenNames ?? [])
+    // The common case: nothing hidden in this scope. Skip the entire disk
+    // discovery instead of scanning and throwing away every summary.
+    if (names !== undefined && names.size === 0) return []
+    const scanned = await this.scan({
+      home: this.home,
+      agentsHome: this.agentsHome,
+      cwd,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    throwIfAborted(options.signal)
+    const winners = pickWinningSkills(scanned)
+    const hidden = names ?? new Set(winners.keys())
+    return [...winners.values()].filter(skill => hidden.has(skill.name)).map(toCandidate)
   }
 
   async get(candidate) {
@@ -267,7 +269,7 @@ export class GateSkillProvider {
     } catch {
       return undefined
     }
-    const parsed = parseSkillText(text)
+    const parsed = parseSkillText(stripBom(text))
     if (!('value' in parsed)) return undefined
     const skill = parsed.value
     return {

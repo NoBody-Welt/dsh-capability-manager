@@ -228,6 +228,10 @@ export class PolicyStore {
     this.dir = options.dir ?? defaultDataDir()
     this.fs = options.fs ?? fs
     this.lock = Promise.resolve()
+    /** Last validated snapshot per policy file; used only to stay live when a later read fails. */
+    this.lastGood = new Map()
+    /** Files whose latest read failed while a last-good snapshot was available. */
+    this.degradedScopes = new Map()
   }
 
   fileFor(kind, id) {
@@ -240,13 +244,17 @@ export class PolicyStore {
     return join(this.dir, dir, `${encodeURIComponent(id)}.json`)
   }
 
-  async read(kind, id) {
+  /**
+   * Read and validate one document without touching the last-good cache.
+   * Returns undefined when the file does not exist (missing policy = empty).
+   */
+  async #readRaw(kind, id) {
     const file = this.fileFor(kind, id)
     let text
     try {
       text = await this.fs.readFile(file, 'utf8')
     } catch (error) {
-      if (error?.code === 'ENOENT') return emptyPolicy()
+      if (error?.code === 'ENOENT') return undefined
       throw error
     }
     let raw
@@ -256,6 +264,50 @@ export class PolicyStore {
       throw new PolicyCorruptError(`policy document is not valid JSON: ${file}`)
     }
     return validatePolicyDocument(raw, file)
+  }
+
+  /**
+   * Read one policy document. A valid document becomes the scope's last-good
+   * snapshot. If a later read fails (corruption, permissions, transient I/O)
+   * while a last-good snapshot exists, that snapshot is returned and the
+   * scope is marked degraded (read-only in the UI) until a valid read or an
+   * explicit repair succeeds. A cold scope with no valid snapshot still throws,
+   * so a damaged file is never silently treated as an empty/inherited policy.
+   */
+  async read(kind, id) {
+    const file = this.fileFor(kind, id)
+    try {
+      const doc = await this.#readRaw(kind, id)
+      if (doc === undefined) {
+        this.lastGood.delete(file)
+        this.degradedScopes.delete(file)
+        return emptyPolicy()
+      }
+      this.lastGood.set(file, doc)
+      this.degradedScopes.delete(file)
+      return doc
+    } catch (error) {
+      const cached = this.lastGood.get(file)
+      if (cached === undefined) throw error
+      this.degradedScopes.set(file, {
+        scope: kind,
+        ...(kind === 'global' ? {} : { id }),
+        code: error instanceof PolicyCorruptError ? 'policy-corrupt' : (error?.code ?? 'policy-read-failed'),
+        message: error instanceof Error ? error.message : String(error),
+      })
+      return cached
+    }
+  }
+
+  /** Current degradation state of one scope, if its latest read used a last-good snapshot. */
+  degraded(kind, id) {
+    let file
+    try {
+      file = this.fileFor(kind, id)
+    } catch {
+      return undefined
+    }
+    return this.degradedScopes.get(file)
   }
 
   async list(kind) {
@@ -308,10 +360,18 @@ export class PolicyStore {
     }
     const workspaces = await readValid('workspace')
     const conversations = await readValid('conversation')
-    const count = (docs, key) => docs.reduce((total, doc) => total + (Object.hasOwn(doc.entries, key) ? 1 : 0), 0)
+    const tally = docs => {
+      const counts = new Map()
+      for (const doc of docs) {
+        for (const key of Object.keys(doc.entries)) counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+      return counts
+    }
+    const workspaceCounts = tally(workspaces)
+    const conversationCounts = tally(conversations)
     return {
-      workspace: (key) => count(workspaces, key),
-      conversation: (key) => count(conversations, key),
+      workspace: (key) => workspaceCounts.get(key) ?? 0,
+      conversation: (key) => conversationCounts.get(key) ?? 0,
     }
   }
 
@@ -334,6 +394,9 @@ export class PolicyStore {
 
     const task = async () => {
       const current = await this.read(kind, id)
+      if (this.degradedScopes.has(this.fileFor(kind, id))) {
+        throw new PolicyError('policy-degraded', 'policy document is read-only until the damaged source recovers or is reset', 409)
+      }
       if (current.revision !== expectedRevision) throw new PolicyConflictError(current.revision)
       const entries = { ...current.entries }
       if (value === null) delete entries[key]
@@ -360,7 +423,7 @@ export class PolicyStore {
     const task = async () => {
       let corrupt = false
       try {
-        await this.read(kind, id)
+        await this.#readRaw(kind, id)
       } catch (error) {
         if (error instanceof PolicyCorruptError) corrupt = true
         else throw error
@@ -388,6 +451,8 @@ export class PolicyStore {
       await handle.close()
       handle = undefined
       await this.fs.rename(temp, file)
+      this.lastGood.set(file, doc)
+      this.degradedScopes.delete(file)
     } catch (error) {
       if (handle) await handle.close().catch(() => {})
       await this.fs.rm(temp, { force: true }).catch(() => {})

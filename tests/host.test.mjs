@@ -291,6 +291,31 @@ test('host integration: three scopes, skill shadow provider, MCP direct-tool gat
   })
   assert.equal(stale.status, 409)
 
+  // Corrupt the global document after a valid snapshot has been read: the
+  // runtime keeps enforcing the last-good policy, reports degradation and
+  // blocks writes until an explicit reset.
+  await writeFile(join(root, 'policy', 'global.json'), '{broken')
+  const degradedInventory = await call('GET', API.inventory, { kind: 'global' })
+  assert.equal(degradedInventory.status, 200)
+  assert.equal(degradedInventory.body.scope.degraded, true)
+  assert.equal(degradedInventory.body.scope.degradedCode, 'policy-corrupt')
+  assert.ok(degradedInventory.body.items.every(item => item.canEdit === false))
+  const degradedSkill = degradedInventory.body.items.find(item => item.kind === 'skill' && item.name === 'demo-skill')
+  assert.equal(degradedSkill.effective, false)
+  const blocked = await call('POST', API.decision, undefined, {
+    kind: 'global',
+    capabilityKey: 'skill:demo-skill',
+    value: true,
+    expectedRevision: degradedInventory.body.scope.revision,
+  })
+  assert.equal(blocked.status, 409)
+  assert.equal(blocked.body.error, 'policy-degraded')
+  const reset = await call('POST', API.reset, undefined, { kind: 'global' })
+  assert.equal(reset.status, 200)
+  const afterReset = await call('GET', API.inventory, { kind: 'global' })
+  assert.equal(afterReset.status, 200)
+  assert.equal(afterReset.body.scope.degraded, undefined)
+
   for (const dispose of effects) {
     try { dispose?.() } catch {}
   }

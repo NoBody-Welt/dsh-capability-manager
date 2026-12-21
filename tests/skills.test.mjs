@@ -107,3 +107,54 @@ test('gate provider fails closed when the policy cannot be read', async (t) => {
   assert.deepEqual(hidden.map(skill => skill.name), ['flat-skill', 'project-skill', 'user-skill'])
   assert.ok(hidden.every(skill => skill.invocation.modelInvocable === false && skill.invocation.userInvocable === false))
 })
+
+test('gate provider skips disk discovery when the hidden set is empty', async (t) => {
+  const { home, agentsHome, project } = await tree(t)
+  let scans = 0
+  const provider = new GateSkillProvider({
+    home,
+    agentsHome,
+    cwd: project,
+    getHiddenNames: async () => new Set(),
+    scan: async () => { scans += 1; return [] },
+    logger: { warn() {} },
+  })
+  assert.deepEqual(await provider.list(), [])
+  assert.equal(scans, 0)
+
+  const hidden = new GateSkillProvider({
+    home,
+    agentsHome,
+    cwd: project,
+    getHiddenNames: async () => new Set(['user-skill']),
+    scan: async options => { scans += 1; return scanSkills(options) },
+    logger: { warn() {} },
+  })
+  assert.deepEqual((await hidden.list()).map(skill => skill.name), ['user-skill'])
+  assert.equal(scans, 1)
+})
+
+test('large Skill bodies are probed for frontmatter but fully loaded on get()', async (t) => {
+  const { home, agentsHome, project } = await tree(t)
+  const directory = join(home, 'skills', 'big-skill')
+  await mkdir(directory, { recursive: true })
+  const body = 'x'.repeat(120000)
+  await writeFile(join(directory, 'SKILL.md'), `---\nname: big-skill\ndescription: big skill description\n---\n\n${body}`)
+
+  const scanned = await scanSkills({ home, agentsHome, cwd: project })
+  const summary = scanned.find(skill => skill.name === 'big-skill')
+  assert.ok(summary)
+  assert.equal(summary.description, 'big skill description')
+
+  const provider = new GateSkillProvider({
+    home,
+    agentsHome,
+    cwd: project,
+    getHiddenNames: async () => new Set(['big-skill']),
+    logger: { warn() {} },
+  })
+  const [candidate] = await provider.list()
+  assert.equal(candidate.name, 'big-skill')
+  const definition = await provider.get(candidate)
+  assert.equal(definition.content, body)
+})

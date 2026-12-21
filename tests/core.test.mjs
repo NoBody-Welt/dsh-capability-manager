@@ -164,6 +164,41 @@ test('store: counts isolates damaged unrelated scopes', async (t) => {
   assert.equal(counts.workspace(key), 1)
 })
 
+test('store: last-good snapshot survives later corruption; writes stay blocked until reset or repair', async (t) => {
+  const { dir, store } = await tempStore(t)
+  const key = skillKey('a')
+  await store.set('global', undefined, key, false, 0)
+  await writeFile(join(dir, 'v1', 'global.json'), '{broken')
+
+  // A valid snapshot exists in this process: reads keep enforcing it and mark
+  // the scope degraded instead of treating the damage as inherit/empty.
+  const cached = await store.read('global')
+  assert.equal(cached.entries[key], false)
+  assert.equal(store.degraded('global')?.code, 'policy-corrupt')
+  await assert.rejects(store.set('global', undefined, key, true, 0), error => error.code === 'policy-degraded')
+  assert.equal((await store.read('global')).entries[key], false)
+
+  const reset = await store.resetCorrupt('global', undefined)
+  assert.equal(reset.revision, 0)
+  assert.equal(store.degraded('global'), undefined)
+  assert.deepEqual((await store.read('global')).entries, {})
+})
+
+test('store: a repaired valid document clears degradation on the next read', async (t) => {
+  const { dir, store } = await tempStore(t)
+  await store.set('global', undefined, skillKey('a'), false, 0)
+  const file = join(dir, 'v1', 'global.json')
+  await writeFile(file, '{broken')
+  assert.equal((await store.read('global')).entries['skill:a'], false)
+  assert.equal(store.degraded('global')?.code, 'policy-corrupt')
+
+  await writeFile(file, JSON.stringify({ version: 1, revision: 7, entries: {} }))
+  const repaired = await store.read('global')
+  assert.equal(repaired.revision, 7)
+  assert.equal(store.degraded('global'), undefined)
+  assert.equal((await store.set('global', undefined, skillKey('b'), false, 7)).revision, 8)
+})
+
 test('store: written document is valid JSON with the expected revision', async (t) => {
   const { dir, store } = await tempStore(t)
   await store.set('workspace', 'space with spaces', skillKey('a-skill'), false, 0)
