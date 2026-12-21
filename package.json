@@ -1,8 +1,28 @@
 {
-  "name": "dsh-capability-manager",
+  "name": "@nobody-welt/dsh-capability-manager",
   "version": "0.3.1",
-  "private": true,
   "description": "Capability Manager for DeepSeek Harness: scoped Skill and MCP availability across global, workspace and conversation levels.",
+  "author": "NoBody-Welt",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NoBody-Welt/dsh-capability-manager.git"
+  },
+  "homepage": "https://github.com/NoBody-Welt/dsh-capability-manager#readme",
+  "bugs": {
+    "url": "https://github.com/NoBody-Welt/dsh-capability-manager/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "skill",
+    "mcp",
+    "capability-manager"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -21,6 +41,7 @@
     "locale",
     "icon.svg",
     "README.md",
+    "LICENSE",
     "docs"
   ],
   "dsh": {
@@ -47,7 +68,6 @@
     "test": "node --test tests/*.test.mjs",
     "check": "node --check index.js && node --check lib/client.js"
   },
-  "license": "MIT",
   "dependencies": {
     "js-yaml": "^5.6.0",
     "react-markdown": "^10.1.0",

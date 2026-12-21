@@ -1,3 +1,3 @@
 - insert:
     - id: capability-manager
-      name: dsh-capability-manager
+      name: '@nobody-welt/dsh-capability-manager'

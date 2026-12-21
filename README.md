@@ -1,4 +1,4 @@
-# 能力管理（dsh-capability-manager）
+# 能力管理（@nobody-welt/dsh-capability-manager）
 
 在 DeepSeek Harness 中为 **Skill 与 MCP** 提供统一的三级可用性管理。用户入口只为三层没有新增概念：
 
@@ -19,11 +19,13 @@ pnpm run build
 
 （`esbuild` 的预编译二进制随可选依赖安装，无需执行其 postinstall；若不使用 `--ignore-scripts`，pnpm 会提示有被忽略的构建脚本，但构建仍可使用。）
 
-然后在 DSH 的 **插件 → 添加插件** 中选择本目录（或把目录作为本地包安装）。插件的 Host 入口是 `index.js`，浏览器入口是已经构建好的 `lib/client.js`。
+发布版可在 DSH 的 **插件 → 添加插件** 中安装 `@nobody-welt/dsh-capability-manager@0.3.1`。本地开发时也可以选择本目录（或把目录作为本地包安装）。插件的 Host 入口是 `index.js`，浏览器入口是已经构建好的 `lib/client.js`。
 
 ## 从旧版 `capability-center` 升级
 
-本版本已彻底改名为 `dsh-capability-manager`。首次加载新版时，如果新数据目录不存在而旧目录存在，会把整个 `$DSH_HOME/capability-center/` 移动到 `$DSH_HOME/capability-manager/`，保留所有 profile 的策略；跨卷或直接移动失败时会先复制到临时目录，再切换为新目录。如果新目录已经存在，则不会覆盖，也不会删除旧目录。
+本版本已迁移到包名 `@nobody-welt/dsh-capability-manager`，数据目录仍保持 `capability-manager`。首次加载新版时，如果新数据目录不存在而旧目录存在，会把整个 `$DSH_HOME/capability-center/` 移动到 `$DSH_HOME/capability-manager/`，保留所有 profile 的策略；跨卷或直接移动失败时会先复制到临时目录，再切换为新目录。如果新目录已经存在，则不会覆盖，也不会删除旧目录。
+
+由于 npm 包名变更，旧的 `dsh-capability-manager` 本地安装不会被自动替换：请在 DSH 的插件管理中移除旧条目，再安装 `@nobody-welt/dsh-capability-manager@0.3.1`（或重新选择本目录）。已有三级策略数据继续沿用，无需迁移。
 
 浏览器中的「隐藏只读」偏好会自动从旧 localStorage key 迁移到新 key。HTTP 路由和自定义请求头也改为 `capability-manager` / `x-dsh-capability-manager`。
 

@@ -18,7 +18,7 @@ await build({
     'process.env.NODE_ENV': '"production"',
   },
   banner: {
-    js: 'window.__ModuleLoader__.load({ id: "dsh-capability-manager", factory: (require) => { var module = { exports: {} }; var exports = module.exports;',
+    js: 'window.__ModuleLoader__.load({ id: "@nobody-welt/dsh-capability-manager", factory: (require) => { var module = { exports: {} }; var exports = module.exports;',
   },
   footer: {
     js: 'return module.exports; } });',
