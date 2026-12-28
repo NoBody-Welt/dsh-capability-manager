@@ -57,6 +57,20 @@ test('scanner covers user, shared-agent and project roots with official ranks', 
   assert.equal(byName.get('flat-skill').invocation.userInvocable, false)
 })
 
+test('project root discovery follows .git, not an inner .dsh directory', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'capability-manager-skill-root-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const project = join(root, 'repo')
+  const nested = join(project, 'packages', 'app')
+  const loose = join(root, 'loose', 'nested')
+  await mkdir(join(project, '.git'), { recursive: true })
+  await mkdir(join(nested, '.dsh'), { recursive: true })
+  await mkdir(join(root, 'loose', '.dsh'), { recursive: true })
+  await mkdir(loose, { recursive: true })
+  assert.equal(await findProjectRoot(nested), project)
+  assert.equal(await findProjectRoot(loose), loose)
+})
+
 test('same-name selection prefers the official stronger source', () => {
   const winner = pickWinningSkills([
     { name: 'shared', rank: 400, path: 'user' },

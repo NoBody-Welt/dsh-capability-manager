@@ -61,13 +61,13 @@ async function exists(path) {
 
 /**
  * Match the official filesystem provider's project-root convention: the
- * nearest ancestor carrying .git or .dsh; otherwise the supplied directory.
+ * nearest ancestor carrying `.git`; otherwise the supplied directory.
  */
 export async function findProjectRoot(cwd) {
   const start = resolve(cwd)
   let current = start
   for (let depth = 0; depth < 64; depth += 1) {
-    if (await exists(join(current, '.git')) || await exists(join(current, '.dsh'))) return current
+    if (await exists(join(current, '.git'))) return current
     const parent = dirname(current)
     if (parent === current) break
     current = parent

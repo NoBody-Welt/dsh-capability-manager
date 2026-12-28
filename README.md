@@ -19,17 +19,25 @@ pnpm run build
 
 （`esbuild` 的预编译二进制随可选依赖安装，无需执行其 postinstall；若不使用 `--ignore-scripts`，pnpm 会提示有被忽略的构建脚本，但构建仍可使用。）
 
-发布版可在 DSH 的 **插件 → 添加插件** 中安装 `@nobody-welt/dsh-capability-manager@0.3.1`。本地开发时也可以选择本目录（或把目录作为本地包安装）。插件的 Host 入口是 `index.js`，浏览器入口是已经构建好的 `lib/client.js`。
+发布版可在 DSH 的 **插件 → 添加插件** 中安装 `@nobody-welt/dsh-capability-manager@0.4.1`。本地开发时也可以选择本目录（或把目录作为本地包安装）。插件的 Host 入口是 `index.js`，浏览器入口是已经构建好的 `lib/client.js`。
+
+## DSH 0.4 兼容更新
+
+本版本面向 DSH `0.4.0-rc.1`，兼容声明已更新为 `engines.dsh: ^0.4.0-rc.1`，Node 要求与 DSH 一致（`^24.22.3 || >=26.13.1`）。
+
+DSH 0.4 的工作区不再有单一的 `workspace.path`，而是通过 `workspaceRegistry.environments` 读取默认环境中的一组目录。本插件已改为从默认环境读取目录：工作区级清单、全局清单和工作区详情的 Skill 扫描会覆盖该环境的所有目录，同一同名 Skill 只保留一个生效版本；保存与打开文件仍由 Host 通过目标 ID 校验真实路径。无需清除已有可用性策略。
+
+会话级扫描和 Skill 门禁也改为优先读取 `ctx.workingDirectory.get(session)` 的当前工作目录，不再只依赖创建时的 `SessionHeader.cwd`（没有 live Session 或服务不可用时仍回退 header）。项目 Skill 根目录判定与 DSH 0.4 一致：只认最近的 `.git` 祖先，没有 `.git` 时使用当前目录。
+
+如果 DSH 启动时已经因旧兼容声明跳过了本插件，更新后请完全退出并重新打开 DSH（或在插件管理中重新启用）；仅刷新页面不一定足以让 Host 重新执行兼容性检查。
 
 ## 从旧版 `capability-center` 升级
 
 本版本已迁移到包名 `@nobody-welt/dsh-capability-manager`，数据目录仍保持 `capability-manager`。首次加载新版时，如果新数据目录不存在而旧目录存在，会把整个 `$DSH_HOME/capability-center/` 移动到 `$DSH_HOME/capability-manager/`，保留所有 profile 的策略；跨卷或直接移动失败时会先复制到临时目录，再切换为新目录。如果新目录已经存在，则不会覆盖，也不会删除旧目录。
 
-由于 npm 包名变更，旧的 `dsh-capability-manager` 本地安装不会被自动替换：请在 DSH 的插件管理中移除旧条目，再安装 `@nobody-welt/dsh-capability-manager@0.3.1`（或重新选择本目录）。已有三级策略数据继续沿用，无需迁移。
+由于 npm 包名变更，旧的 `dsh-capability-manager` 本地安装不会被自动替换：请在 DSH 的插件管理中移除旧条目，再安装 `@nobody-welt/dsh-capability-manager@0.4.1`（或重新选择本目录）。已有三级策略数据继续沿用，无需迁移。
 
 浏览器中的「隐藏只读」偏好会自动从旧 localStorage key 迁移到新 key。HTTP 路由和自定义请求头也改为 `capability-manager` / `x-dsh-capability-manager`。
-
-由于 Desktop 当前安装记录仍引用旧包名，需要在 DSH 的插件管理中**移除旧的能力管理插件，再通过「添加插件」重新选择本目录安装**。重新加载新版后，旧策略目录会自动迁移。
 
 ## 当前实现范围
 
@@ -56,7 +64,8 @@ pnpm run build
 
 ### 当前 DSH 版本下的限制
 
-- **MCP 是有限模式**。DSH 0.3.0-rc.4 没有向第三方提供按 Agent 作用域隐藏 MCP 的官方接口；`tools.restrict()` 不影响 on-demand 加载到 Agent 自有作用域的工具，`mcp-resources` 的共享资源工具、服务器名提示和 MCP instructions 也不能由 `restrict()` 完整移除。界面会明确标出「部分生效」。隐藏不会停止 MCP 服务，也不会撤销授权。
+- **MCP 是有限模式**。当前 DSH 0.4.0-rc.1 仍未向第三方提供按 Agent 作用域隐藏 MCP 的官方接口；`tools.restrict()` 不影响 on-demand 加载到 Agent 自有作用域的工具，`mcp-resources` 的共享资源工具、服务器名提示和 MCP instructions 也不能由 `restrict()` 完整移除。界面会明确标出「部分生效」。隐藏不会停止 MCP 服务，也不会撤销授权。
+- **远程执行主机下的 Skill 覆盖仍有限**。本插件的本地扫描与影子 provider 面向本机文件系统；如果组合启用了远程 execution host 并让 Skill 来自该主机，当前不能在那台主机上精确覆盖。默认 Desktop 本地环境不受影响。
 - **Skill 只覆盖本地文件来源**。内置、运行时注册、preset 注入且没有本地文件路径来源的 Skill 是只读项，不能在本插件中开/关。`skill:<name>` 是所有同名候选的共享逻辑键；不同工作区的同名本地 Skill 会共用全局默认。
 - **`/` 菜单使用兼容过滤器**。能力管理包装当前 `/skill` 输入源（这是 DSH 的内部源表）以过滤隐藏名称；Host 的 provider 影子与 `/` 过滤同时生效。隐藏时只靠过滤器即可从已缓存的 `/` 列表中移除；恢复开启/继承时 Host 仍会发出 `plugin-manager/changed`（`dsh-client-ui-skill` 用它清空按 Session 的目录缓存），使 Skill 重新出现在 `/` 菜单。如果上游源结构或缓存事件改变，模型目录仍由 Host 路径保护，但 `/` 菜单可能需要上游提供正式的失效通道。
 - 可用性开关不修改 Skill 文件、MCP 配置/凭据，也不启停 MCP 进程；只有编辑窗的显式保存会修改 Skill 原文或受支持的 MCP 配置字段。本版本不新增／删除 MCP 服务、不编辑认证方式和凭据，不安装/卸载插件。
@@ -87,7 +96,7 @@ $DSH_HOME/capability-manager/<profile>/v1/
 - 旧目录事件仍在 append-only 日志和用户可见历史中，满足设计 C-05「不改写历史」；
 - 首次发布、找不到旧目录（例如压缩后）、surface API 缺失、步骤已取消或追加失败时，保持原 decision 不变，回退到 DSH 的追加行为。
 
-这属于 DSH 0.3.0-rc.4 的兼容层：只修改本插件，不改动 DSH 安装包。若后续 DSH 版本的消息结构或 surface API 发生变化，会自动回退到原来的追加行为。
+这属于 DSH surface API 的兼容层：只修改本插件，不改动 DSH 安装包。0.3.0-rc.4 引入该层；0.4.0-rc.1 仍提供所用的 `surfaceOp` 替换与消息类型，若之后消息结构或 surface API 变化，会自动回退到原来的追加行为。
 
 HTTP 接口位于 `/api/capability-manager/`：
 

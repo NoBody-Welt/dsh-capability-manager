@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -80,10 +80,11 @@ test('host integration: three scopes, skill shadow provider, MCP direct-tool gat
   }
   const effects = []
   const header = { id: 'session-1', cwd: project, origin: undefined }
+  const environment = { id: 'env-workspace-1', resources: [{ kind: 'dir', path: project }] }
   const workspace = {
     id: 'workspace-1',
     title: 'Demo workspace',
-    path: project,
+    defaultEnvironmentId: 'env-workspace-1',
     sessionIds: ['session-1'],
     getSessionHeaders: () => [header],
   }
@@ -139,15 +140,18 @@ test('host integration: three scopes, skill shadow provider, MCP direct-tool gat
     },
   }
   const agent = { id: 'session-1', ctx: agentCtx, session: { id: 'session-1', header } }
+  let activeWorkingDirectory = project
 
   const services = {
     skills: { async list() { return [] } },
     tools: { getAll: () => tools },
     agents: { list: () => [agent] },
     sessions: { get: id => id === 'session-1' ? { id, header } : undefined },
+    workingDirectory: { get: () => activeWorkingDirectory },
     workspaceRegistry: {
       list: () => [workspace],
       get: id => id === 'workspace-1' ? workspace : undefined,
+      environments: { get: id => id === 'env-workspace-1' ? environment : undefined },
       resolveByPath: async () => workspace,
     },
     connectors: {
@@ -214,6 +218,11 @@ test('host integration: three scopes, skill shadow provider, MCP direct-tool gat
 
   const global = await call('GET', API.inventory, { kind: 'global' })
   assert.equal(global.status, 200)
+  const health = await call('GET', API.health)
+  const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(health.status, 200)
+  assert.equal(health.body.name, 'capability-manager')
+  assert.equal(health.body.version, packageJson.version, 'health version stays in sync with package.json')
   const skill = global.body.items.find(item => item.name === 'demo-skill')
   assert.equal(skill.key, 'skill:demo-skill')
   assert.equal(skill.controllable, true)
@@ -281,6 +290,24 @@ test('host integration: three scopes, skill shadow provider, MCP direct-tool gat
   assert.equal(workspaceSkill.effective, false)
   assert.equal(workspaceSkill.effectiveSource, 'workspace')
   assert.equal((await agentState.provider.list({ cwd: project })).length, 0)
+
+  const movedProject = join(root, 'moved-project')
+  await mkdir(join(movedProject, '.git'), { recursive: true })
+  await mkdir(join(movedProject, '.dsh', 'skills', 'moved-skill'), { recursive: true })
+  await mkdir(join(project, '.dsh', 'skills', 'original-skill'), { recursive: true })
+  await writeFile(join(movedProject, '.dsh', 'skills', 'moved-skill', 'SKILL.md'), [
+    '---', 'name: moved-skill', 'description: moved skill', '---', '', '# moved-skill', '',
+  ].join('\n'))
+  await writeFile(join(project, '.dsh', 'skills', 'original-skill', 'SKILL.md'), [
+    '---', 'name: original-skill', 'description: original skill', '---', '', '# original-skill', '',
+  ].join('\n'))
+  activeWorkingDirectory = movedProject
+  const movedInventory = await call('GET', API.inventory, { kind: 'session', id: 'session-1' })
+  assert.equal(movedInventory.status, 200)
+  assert.equal(movedInventory.body.scope.cwd, movedProject)
+  const movedSkill = movedInventory.body.items.find(item => item.name === 'moved-skill')
+  assert.equal(movedSkill.controllable, true)
+  assert.equal(movedInventory.body.items.some(item => item.name === 'original-skill'), false)
 
   const stale = await call('POST', API.decision, undefined, {
     kind: 'session',

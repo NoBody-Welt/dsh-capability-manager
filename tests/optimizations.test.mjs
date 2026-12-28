@@ -45,10 +45,11 @@ test('MCP refreshes coalesce, self restriction events do not requeue, and hidden
   }
   const stats = { watch: 0, restrictApply: 0, pluginChangeEmits: 0, skillInvalidations: 0 }
   const header = { id: 'session-1', cwd: project }
+  const environment = { id: 'env-workspace-1', resources: [{ kind: 'dir', path: project }] }
   const workspace = {
     id: 'workspace-1',
     title: 'Demo workspace',
-    path: project,
+    defaultEnvironmentId: 'env-workspace-1',
     sessionIds: ['session-1'],
     getSessionHeaders: () => [header],
   }
@@ -92,7 +93,11 @@ test('MCP refreshes coalesce, self restriction events do not requeue, and hidden
     tools: { getAll: () => tools },
     agents: { list: () => [agent] },
     sessions: { get: id => id === 'session-1' ? { id, header } : undefined },
-    workspaceRegistry: { list: () => [workspace], get: id => id === 'workspace-1' ? workspace : undefined },
+    workspaceRegistry: {
+      list: () => [workspace],
+      get: id => id === 'workspace-1' ? workspace : undefined,
+      environments: { get: id => id === 'env-workspace-1' ? environment : undefined },
+    },
     connectors: {
       async *watchServers() {
         stats.watch += 1

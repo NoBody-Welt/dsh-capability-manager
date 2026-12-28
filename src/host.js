@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   PolicyConflictError,
   PolicyError,
@@ -113,6 +113,40 @@ function safeWorkspaces(ctx) {
   } catch {
     return []
   }
+}
+
+/**
+ * Directories a workspace owns in DSH 0.4+. A workspace no longer carries a
+ * single `path`; its default environment lists every directory it can work in.
+ * The first directory is the main directory used for new Sessions.
+ */
+function workspaceEnvironmentDirectories(ctx, workspace) {
+  try {
+    const environments = getFrom(ctx, 'workspaceRegistry')?.environments
+    if (typeof environments?.get !== 'function' || typeof workspace?.defaultEnvironmentId !== 'string') return []
+    const environment = environments.get(workspace.defaultEnvironmentId)
+    if (!environment || !Array.isArray(environment.resources)) return []
+    const directories = []
+    for (const resource of environment.resources) {
+      if (resource?.kind === 'dir' && typeof resource.path === 'string' && resource.path !== '') {
+        directories.push(resource.path)
+      }
+    }
+    return directories
+  } catch {
+    return []
+  }
+}
+
+function workspaceContextsForDirectories(title, directories) {
+  if (directories.length === 0) return [{ label: `工作区：${title}`, cwd: undefined }]
+  const names = directories.map(directory => basename(directory) || directory)
+  return directories.map((directory, index) => ({
+    label: directories.length === 1
+      ? `工作区：${title}`
+      : `工作区：${title}（${names.filter(name => name === names[index]).length > 1 ? directory : names[index]}）`,
+    cwd: directory,
+  }))
 }
 
 function mcpRuntime(view, connector) {
@@ -237,8 +271,31 @@ export function apply(ctx, config) {
     return agent?.session?.header
   }
 
+  function getWorkingDirectory(session, header) {
+    if (session) {
+      try {
+        const workingDirectory = service('workingDirectory')
+        if (typeof workingDirectory?.get === 'function') {
+          const cwd = workingDirectory.get(session)
+          if (typeof cwd === 'string' && cwd !== '') return cwd
+        }
+      } catch {}
+    }
+    return typeof header?.cwd === 'string' ? header.cwd : undefined
+  }
+
+  function getLiveSession(id) {
+    if (typeof id !== 'string' || id === '') return undefined
+    try {
+      return ctx.sessions.get(id)
+    } catch {
+      return undefined
+    }
+  }
+
   function getAgentCwd(agent) {
-    return getAgentHeader(agent)?.cwd
+    const header = getAgentHeader(agent)
+    return getWorkingDirectory(getLiveSession(agent?.id) ?? agent?.session, header)
   }
 
   async function workspaceForSession(sessionId) {
@@ -261,6 +318,7 @@ export function apply(ctx, config) {
       requestedSessionId: sessionId,
       workspaceId: workspace?.id,
       header: logical.header ?? logical.fallbackHeader ?? header,
+      cwd: getAgentCwd(agent),
       followsParent: logical.followsParent,
       fallbackHeader: logical.fallbackHeader,
       ignoreConversation: logical.unresolvedParent === true,
@@ -327,11 +385,13 @@ export function apply(ctx, config) {
     const scanned = []
     if (scope.kind === 'global') {
       scanned.push(...await safeScan(undefined))
-      for (const workspace of safeWorkspaces(ctx)) scanned.push(...await safeScan(workspace.path))
+      for (const workspace of safeWorkspaces(ctx)) {
+        for (const directory of workspaceEnvironmentDirectories(ctx, workspace)) scanned.push(...await safeScan(directory))
+      }
     } else if (scope.kind === 'workspace') {
-      scanned.push(...await safeScan(scope.path))
+      for (const directory of scope.paths ?? []) scanned.push(...await safeScan(directory))
     } else {
-      scanned.push(...await safeScan(scope.header?.cwd))
+      scanned.push(...await safeScan(scope.cwd))
     }
     const names = []
     for (const name of pickWinningSkills(scanned).keys()) {
@@ -462,8 +522,7 @@ export function apply(ctx, config) {
   }
 
   async function listAgentSkills(agent) {
-    const header = getAgentHeader(agent)
-    const cwd = header?.cwd
+    const cwd = getAgentCwd(agent)
     const byName = new Map()
     const collect = result => {
       const list = Array.isArray(result) ? result : Array.isArray(result?.candidates) ? result.candidates : []
@@ -507,24 +566,30 @@ export function apply(ctx, config) {
 
     if (scope.kind === 'global') {
       scanned.push(...await safeScan(undefined))
-      for (const workspace of safeWorkspaces(ctx)) scanned.push(...await safeScan(workspace.path))
+      for (const workspace of safeWorkspaces(ctx)) {
+        for (const directory of workspaceEnvironmentDirectories(ctx, workspace)) scanned.push(...await safeScan(directory))
+      }
       for (const agent of liveAgents) addOfficial(await listAgentSkills(agent))
       try {
         const result = await ctx.skills.list({})
         addOfficial(Array.isArray(result) ? result : [])
       } catch {}
     } else if (scope.kind === 'workspace') {
-      scanned.push(...await safeScan(scope.path))
+      const directories = scope.paths ?? []
+      for (const directory of directories) scanned.push(...await safeScan(directory))
       for (const agent of liveAgents) {
         const agentScope = await resolveAgentScope(agent)
         if (agentScope.workspaceId === scope.id) addOfficial(await listAgentSkills(agent))
       }
-      try {
-        const result = await ctx.skills.list({ ...(scope.path ? { cwd: scope.path } : {}) })
-        addOfficial(Array.isArray(result) ? result : [])
-      } catch {}
+      const officialContexts = directories.length > 0 ? directories : [undefined]
+      for (const directory of officialContexts) {
+        try {
+          const result = await ctx.skills.list(directory ? { cwd: directory } : {})
+          addOfficial(Array.isArray(result) ? result : [])
+        } catch {}
+      }
     } else {
-      const cwd = scope.header?.cwd
+      const cwd = scope.cwd
       scanned.push(...await safeScan(cwd))
       const agent = liveAgents.find(item => item.id === scope.requestedSessionId)
         ?? liveAgents.find(item => item.id === scope.id)
@@ -649,6 +714,8 @@ export function apply(ctx, config) {
         id: scope.id ?? null,
         title: scope.title,
         ...(scope.path ? { path: scope.path } : {}),
+        ...(scope.paths ? { paths: scope.paths } : {}),
+        ...(scope.cwd ? { cwd: scope.cwd } : {}),
         revision: currentDoc?.revision ?? 0,
         readOnly: scope.readOnly === true,
         ...(scope.followsParent ? { followsParent: true } : {}),
@@ -683,14 +750,16 @@ export function apply(ctx, config) {
     if (scope.kind === 'global') {
       const contexts = [{ label: '用户目录', cwd: undefined }]
       for (const workspace of safeWorkspaces(ctx)) {
-        contexts.push({ label: `工作区：${workspace.title || workspace.path || workspace.id}`, cwd: workspace.path })
+        const directories = workspaceEnvironmentDirectories(ctx, workspace)
+        contexts.push(...workspaceContextsForDirectories(workspace.title || directories[0] || workspace.id, directories))
       }
       return contexts
     }
     if (scope.kind === 'workspace') {
-      return [{ label: `工作区：${scope.title || scope.path || scope.id}`, cwd: scope.path }]
+      const directories = scope.paths ?? []
+      return workspaceContextsForDirectories(scope.title || directories[0] || scope.id, directories)
     }
-    return [{ label: '当前对话', cwd: scope.header?.cwd }]
+    return [{ label: '当前对话', cwd: scope.cwd }]
   }
 
   async function realSkillRoots(contexts) {
@@ -724,10 +793,14 @@ export function apply(ctx, config) {
     const contexts = skillContextsForScope(scope)
     const realRoots = await realSkillRoots(contexts)
     const targets = new Map()
+    const scannedByContext = []
     for (const context of contexts) {
-      const scanned = await safeScan(context.cwd)
+      scannedByContext.push({ context, scanned: await safeScan(context.cwd) })
+    }
+    const winners = pickWinningSkills(scannedByContext.flatMap(entry => entry.scanned))
+    for (const { context, scanned } of scannedByContext) {
       const named = scanned.filter(candidate => candidate.name === name)
-      const winner = pickWinningSkills(scanned).get(name)
+      const winner = winners.get(name)
       for (const candidate of named) {
         let realPath
         try {
@@ -800,12 +873,24 @@ export function apply(ctx, config) {
   async function readOnlySkillDefinition(scope, name) {
     if (typeof ctx.skills?.get !== 'function') return undefined
     const options = {}
-    if (scope.kind === 'workspace' && scope.path) options.cwd = scope.path
+    if (scope.kind === 'workspace') {
+      for (const directory of scope.paths ?? []) {
+        try {
+          const definition = await ctx.skills.get(name, { cwd: directory })
+          if (definition) return definition
+        } catch {}
+      }
+      try {
+        return await ctx.skills.get(name, {})
+      } catch {
+        return undefined
+      }
+    }
     if (scope.kind === 'session') {
       const agent = safeAgents(ctx).find(candidate => candidate.id === scope.requestedSessionId)
         ?? safeAgents(ctx).find(candidate => candidate.id === scope.id)
       if (agent) options.scope = agent
-      if (scope.header?.cwd) options.cwd = scope.header.cwd
+      if (scope.cwd) options.cwd = scope.cwd
     }
     try {
       return await ctx.skills.get(name, options)
@@ -938,12 +1023,14 @@ export function apply(ctx, config) {
       if (typeof id !== 'string' || id === '') throw new PolicyError('scope-required', 'workspace id is required')
       const workspace = ctx.workspaceRegistry.get(id)
       if (!workspace) throw new PolicyError('workspace-not-found', 'workspace not found', 404)
+      const directories = workspaceEnvironmentDirectories(ctx, workspace)
       return {
         kind: 'workspace',
         id: workspace.id,
         workspaceId: workspace.id,
-        title: workspace.title || workspace.path,
-        path: workspace.path,
+        title: workspace.title || directories[0] || workspace.id,
+        ...(directories[0] ? { path: directories[0] } : {}),
+        paths: directories,
         readOnly: false,
       }
     }
@@ -956,6 +1043,7 @@ export function apply(ctx, config) {
       if (!workspace && requested.fallbackHeader && requested.followsParent && requested.unresolvedParent) {
         workspace = await workspaceForSession(requested.fallbackHeader.id)
       }
+      const liveSession = getLiveSession(requested.sessionId) ?? getLiveSession(id)
       return {
         kind: 'session',
         id: requested.sessionId,
@@ -963,6 +1051,7 @@ export function apply(ctx, config) {
         title: '本对话',
         workspaceId: workspace?.id,
         header: viewHeader,
+        cwd: getWorkingDirectory(liveSession, viewHeader),
         followsParent: requested.followsParent,
         readOnly: requested.followsParent,
         readOnlyReason: requested.followsParent ? 'child-conversation' : undefined,
@@ -1607,7 +1696,7 @@ export function apply(ctx, config) {
             res.end()
             return
           }
-          responseJson(res, 200, { ok: true, name, version: '0.3.1' })
+          responseJson(res, 200, { ok: true, name, version: '0.4.1' })
         },
       }),
     ]

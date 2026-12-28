@@ -45,6 +45,7 @@ async function createHarness(t, options = {}) {
   const dshHome = join(root, 'dsh-home')
   const agentsHome = join(root, 'agents-home')
   const workspaces = options.workspaces ?? []
+  const environments = options.environments ?? new Map()
   await mkdir(dshHome, { recursive: true })
   await mkdir(agentsHome, { recursive: true })
   const previousHome = process.env.DSH_HOME
@@ -98,6 +99,7 @@ async function createHarness(t, options = {}) {
     workspaceRegistry: {
       list: () => workspaces,
       get: id => workspaces.find(workspace => workspace.id === id),
+      environments: { get: id => typeof environments?.get === 'function' ? environments.get(id) : undefined },
     },
     connectors,
     mcpManager: { list: () => options.runtime ?? [] },
@@ -243,11 +245,17 @@ test('global same-name Skill copies require an explicit target; workspace select
     await mkdir(join(project, '.git'), { recursive: true })
     await mkdir(join(project, '.dsh', 'skills', 'shared'), { recursive: true })
   }
+  const envA = 'env-ws-a'
+  const envB = 'env-ws-b'
   const workspaces = [
-    { id: 'ws-a', title: 'Project A', path: projectA },
-    { id: 'ws-b', title: 'Project B', path: projectB },
+    { id: 'ws-a', title: 'Project A', defaultEnvironmentId: envA, sessionIds: [], getSessionHeaders: () => [] },
+    { id: 'ws-b', title: 'Project B', defaultEnvironmentId: envB, sessionIds: [], getSessionHeaders: () => [] },
   ]
-  const harness = await createHarness(t, { workspaces })
+  const environments = new Map([
+    [envA, { id: envA, resources: [{ kind: 'dir', path: projectA }] }],
+    [envB, { id: envB, resources: [{ kind: 'dir', path: projectB }] }],
+  ])
+  const harness = await createHarness(t, { workspaces, environments })
   await mkdir(join(harness.dshHome, 'skills', 'shared'), { recursive: true })
   await writeFile(join(harness.dshHome, 'skills', 'shared', 'SKILL.md'), skillText('shared', 'user copy'))
   await writeFile(join(projectA, '.dsh', 'skills', 'shared', 'SKILL.md'), skillText('shared', 'project A copy'))
@@ -271,6 +279,56 @@ test('global same-name Skill copies require an explicit target; workspace select
   assert.ok(effective.path.includes('project-a'))
   assert.equal(effective.writable, true)
   assert.ok(workspace.body.targets.some(target => target.writable === false && target.reason === 'shadowed-in-scope'))
+})
+
+test('workspace environment scans every owned directory and keeps one effective copy', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'capability-manager-env-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const projectA = join(root, 'project-a')
+  const projectB = join(root, 'project-b')
+  for (const project of [projectA, projectB]) await mkdir(join(project, '.git'), { recursive: true })
+  await mkdir(join(projectA, '.dsh', 'skills', 'alpha'), { recursive: true })
+  await mkdir(join(projectB, '.dsh', 'skills', 'beta'), { recursive: true })
+  await mkdir(join(projectB, '.dsh', 'skills', 'shared'), { recursive: true })
+  await mkdir(join(projectA, '.dsh', 'skills', 'shared'), { recursive: true })
+  await writeFile(join(projectA, '.dsh', 'skills', 'alpha', 'SKILL.md'), skillText('alpha'))
+  await writeFile(join(projectB, '.dsh', 'skills', 'beta', 'SKILL.md'), skillText('beta'))
+  await writeFile(join(projectA, '.dsh', 'skills', 'shared', 'SKILL.md'), skillText('shared', 'project A copy'))
+  await writeFile(join(projectB, '.dsh', 'skills', 'shared', 'SKILL.md'), skillText('shared', 'project B copy'))
+
+  const envId = 'env-multi'
+  const workspace = {
+    id: 'ws-multi',
+    title: 'Multi-directory workspace',
+    defaultEnvironmentId: envId,
+    sessionIds: [],
+    getSessionHeaders: () => [],
+  }
+  const environments = new Map([[
+    envId,
+    { id: envId, resources: [{ kind: 'dir', path: projectA }, { kind: 'dir', path: projectB }] },
+  ]])
+  const harness = await createHarness(t, { workspaces: [workspace], environments })
+
+  const inventory = await harness.call('GET', API.inventory, { kind: 'workspace', id: 'ws-multi' })
+  assert.equal(inventory.status, 200)
+  assert.equal(inventory.body.scope.path, projectA)
+  assert.deepEqual(inventory.body.scope.paths, [projectA, projectB])
+  const skills = inventory.body.items.filter(item => item.kind === 'skill').map(item => item.name)
+  assert.ok(skills.includes('alpha'), 'Skill from the first environment directory is listed')
+  assert.ok(skills.includes('beta'), 'Skill from the second environment directory is listed')
+  assert.equal(skills.filter(name => name === 'shared').length, 1)
+
+  const detail = await harness.call('GET', API.detail, {
+    kind: 'workspace',
+    id: 'ws-multi',
+    capabilityKey: 'skill:shared',
+  })
+  assert.equal(detail.status, 200)
+  assert.equal(detail.body.targets.length, 2)
+  assert.equal(detail.body.targets.filter(target => target.writable).length, 1, 'one winning file is editable')
+  assert.ok(detail.body.targets.some(target => target.path.includes('project-a')))
+  assert.ok(detail.body.targets.some(target => target.path.includes('project-b')))
 })
 
 test('MCP detail masks structured secrets; save round-trips only supported free-text fields with expectedRevision', async (t) => {

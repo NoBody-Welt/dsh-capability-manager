@@ -5,7 +5,7 @@
 | --- | --- |
 | 文档状态 | 设计稿 v1.1（补充评估 dsh-skill-hub） |
 | 日期 | 2026-12-19 |
-| 目标运行时 | DSH 0.3.0-rc.4（已核对当前安装） |
+| 目标运行时 | DSH 0.4.0-rc.1（已核对当前安装） |
 | 插件工作名 | DSH 能力管理（`dsh-capability-manager`） |
 | 管理对象 | Skill、MCP 服务 |
 | 补充评估对象 | cheshireez/dsh-skill-hub 0.3.41（main 分支源码快照） |

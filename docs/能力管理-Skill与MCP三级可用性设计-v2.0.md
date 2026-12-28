@@ -3,15 +3,17 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档状态 | 设计稿 v2.0；0.3.1 已实现卡片、详情、A1 编辑窗、受控写入与本地文件操作（验证范围见 README） |
+| 文档状态 | 设计稿 v2.0；0.3.1 已实现卡片、详情、A1 编辑窗、受控写入与本地文件操作；0.4.1 同步 DSH 0.4.0-rc.1 的工作区环境、当前工作目录与 `.git` 根目录 API（验证范围见 README） |
 | 日期 | 2026-12-21 |
-| 目标运行时 | DSH 0.3.0-rc.4（已核对运行版本与安装源码） |
-| 实现对象 | `@nobody-welt/dsh-capability-manager`（当前 `0.3.1`） |
+| 目标运行时 | DSH 0.4.0-rc.1（已核对运行版本与安装源码） |
+| 实现对象 | `@nobody-welt/dsh-capability-manager`（当前 `0.4.1`） |
 | 上一版本 | [能力管理设计文档 v1.1](./能力管理-Skill与MCP三级可用性设计.md) |
 | 视觉参考 | 本机 profile 中的 `dsh-context` 0.97.0「上下文洞察」页；仅参考卡片层级，不作为依赖 |
 | 关键词 | 三级可用性、半透明能力卡、详情、Markdown、实时预览、独立编辑窗 |
 
 > 本文主体仍是规范与设计理由；实现状态以仓库 README 的“当前实现范围”和实际验证为准。完整 MCP 模式、全来源覆盖等上游前置条件不因 0.3.x 的实现而自动满足。
+
+> **DSH 0.4.0-rc.1 兼容补充：** `Workspace.path` 已移除；插件改为从 `workspaceRegistry.environments` 读取工作区默认环境的目录列表。工作区清单会扫描该环境的全部目录，并仍只对外展示一个同名 Skill 的生效版本。会话级扫描与门禁优先使用 `ctx.workingDirectory.get(session)` 的当前目录（回退 `SessionHeader.cwd`）；项目 Skill 根目录只按最近的 `.git` 祖先识别，与 DSH 0.4 filesystem provider 一致。
 
 ---
 
