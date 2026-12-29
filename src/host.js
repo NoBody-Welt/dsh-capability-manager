@@ -1,14 +1,19 @@
 import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import z from '@deepseek-ai/schemastery'
 import {
   PolicyConflictError,
   PolicyError,
   PolicyStore,
+  entryModeOf,
+  holdValueOf,
   isCapabilityKey,
+  isPinnedEntry,
   mcpKey,
   migrateLegacyDataHome,
-  resolveEffective,
+  pinnedValueOf,
+  resolveCapability,
   resolveLogicalSession,
   skillKey,
 } from './core.js'
@@ -43,6 +48,9 @@ import {
 
 export const name = 'capability-manager'
 export const inject = ['webServer', 'skills', 'tools', 'agents', 'sessions', 'workspaceRegistry']
+export const Config = z.object({
+  autoSync: z.boolean().default(true).description('自动同步：将上级的值自动同步到未锚定的下级；已锚定的项由本层决定，不会被覆盖。').volatile(),
+})
 
 export const API = Object.freeze({
   inventory: '/api/capability-manager/inventory',
@@ -54,6 +62,7 @@ export const API = Object.freeze({
   skillContent: '/api/capability-manager/skill-content',
   mcpConfig: '/api/capability-manager/mcp-config',
   openLocation: '/api/capability-manager/open-location',
+  sync: '/api/capability-manager/sync',
 })
 
 const MAX_BODY_BYTES = 64 * 1024
@@ -208,6 +217,19 @@ async function readJson(req, limit = MAX_BODY_BYTES) {
   }
 }
 
+function readConfigBoolean(value, fallback = true) {
+  if (typeof value === 'boolean') return value
+  if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+    try {
+      const current = value.get()
+      return typeof current === 'boolean' ? current : fallback
+    } catch {
+      return fallback
+    }
+  }
+  return typeof value === 'boolean' ? value : fallback
+}
+
 /**
  * Apply the plugin to a DSH Host context.
  *
@@ -238,6 +260,8 @@ export function apply(ctx, config) {
   let internalToolsChangeDepth = 0
   let internalPluginChangeDepth = 0
   let disposed = false
+  let autoSyncState = readConfigBoolean(ctx.fiber?.effectiveConfig?.autoSync ?? config?.autoSync, true)
+  let autoSyncTransition = Promise.resolve()
 
   const warn = (...args) => {
     try {
@@ -360,6 +384,7 @@ export function apply(ctx, config) {
   }
 
   async function hiddenSkillNames(agent) {
+    await ensureAutoSyncState()
     const scope = await resolveAgentScope(agent)
     const docs = await loadDocs(scope.workspaceId, scope.ignoreConversation ? undefined : scope.sessionId)
     const keys = new Set()
@@ -369,7 +394,7 @@ export function apply(ctx, config) {
     const hidden = new Set()
     for (const key of keys) {
       if (!key.startsWith('skill:')) continue
-      if (!resolveEffective(key, docs).value) hidden.add(key.slice('skill:'.length))
+      if (!resolveCapability(key, docs, { autoSync: autoSyncState }).value) hidden.add(key.slice('skill:'.length))
     }
     return hidden
   }
@@ -381,6 +406,7 @@ export function apply(ctx, config) {
    * or MCP catalog are involved.
    */
   async function hiddenSkillsForScope(scope) {
+    await ensureAutoSyncState()
     const docs = await loadDocs(scope.workspaceId, conversationIdForScope(scope))
     const scanned = []
     if (scope.kind === 'global') {
@@ -395,7 +421,7 @@ export function apply(ctx, config) {
     }
     const names = []
     for (const name of pickWinningSkills(scanned).keys()) {
-      if (!resolveEffective(skillKey(name), docs).value) names.push(name)
+      if (!resolveCapability(skillKey(name), docs, { autoSync: autoSyncState }).value) names.push(name)
     }
     return names.sort()
   }
@@ -629,6 +655,7 @@ export function apply(ctx, config) {
   }
 
   async function buildInventory(scope, options = {}) {
+    await ensureAutoSyncState()
     const kinds = options.kinds
     const needSkills = kinds === undefined || kinds.has('skill')
     const needMcp = kinds === undefined || kinds.has('mcp')
@@ -664,35 +691,48 @@ export function apply(ctx, config) {
 
     const items = []
     for (const base of [...skills, ...mcp]) {
-      const resolved = resolveEffective(base.key, docs)
+      const resolved = resolveCapability(base.key, docs, { autoSync: autoSyncState })
       let decision
       let inheritTarget = null
       let inheritValue = null
       if (scope.kind === 'global') {
         decision = resolved.layers.global
       } else if (scope.kind === 'workspace') {
-        decision = resolved.layers.workspace
+        decision = pinnedValueOf(docs.workspace, base.key)
         inheritTarget = 'global'
         inheritValue = resolved.layers.global
       } else {
-        decision = resolved.layers.conversation
+        decision = ignoreConversation ? null : pinnedValueOf(docs.conversation, base.key)
         if (docs.workspace) {
           inheritTarget = 'workspace'
-          inheritValue = resolved.layers.workspace ?? resolved.layers.global
+          inheritValue = resolved.parentValue
         } else {
           inheritTarget = 'global'
           inheritValue = resolved.layers.global
         }
       }
       const controllable = base.controllable === true
+      const mode = scope.kind === 'global'
+        ? 'root'
+        : scope.kind === 'workspace'
+          ? resolved.states.workspace
+          : ignoreConversation
+            ? resolved.states.workspace
+            : resolved.states.conversation
       const item = {
         ...base,
         decision,
+        mode,
         inheritTarget,
         inheritValue,
         effective: controllable ? resolved.value : null,
         effectiveSource: controllable ? resolved.source : null,
         layers: resolved.layers,
+        holdValue: scope.kind === 'workspace'
+          ? holdValueOf(docs.workspace, base.key)
+          : scope.kind === 'session'
+            ? (ignoreConversation ? null : holdValueOf(docs.conversation, base.key))
+            : null,
         canEdit: !scope.readOnly && degradation === undefined && controllable,
       }
       if (scope.kind === 'global' && countsMaybe) {
@@ -727,6 +767,8 @@ export function apply(ctx, config) {
           degradedMessage: degradation.message,
         }),
       },
+      settings: { autoSync: autoSyncState },
+      autoSync: autoSyncState,
       capabilities: {
         skill: {
           mode: 'file-provider-shadow',
@@ -1079,6 +1121,117 @@ export function apply(ctx, config) {
     }
   }
 
+  function readCurrentAutoSync() {
+    return readConfigBoolean(ctx.fiber?.effectiveConfig?.autoSync ?? config?.autoSync, true)
+  }
+
+  /**
+   * Detect plugin-level `autoSync` changes even when they happen through the
+   * DSH Settings form. HOLD snapshots from the previous direction are cleared;
+   * rows without a snapshot then freeze at their current effective value.
+   */
+  async function ensureAutoSyncState() {
+    const next = readCurrentAutoSync()
+    if (next === autoSyncState) return autoSyncState
+    const run = autoSyncTransition.then(async () => {
+      const latest = readCurrentAutoSync()
+      if (latest === autoSyncState) return latest
+      await store.clearHolds()
+      autoSyncState = latest
+      invalidateSkillControls()
+      emitPluginManagerChanged()
+      void queueMcpRefresh()
+      return latest
+    })
+    autoSyncTransition = run.then(() => undefined, () => undefined)
+    try {
+      return await run
+    } catch (error) {
+      warn('auto-sync setting change could not be applied', error)
+      throw new PolicyError('auto-sync-transition-failed', '自动同步设置已变化，但策略快照切换失败，请重试', 503)
+    }
+  }
+
+  function knownWorkspaceIds() {
+    return [...new Set(safeWorkspaces(ctx).map(workspace => workspace.id).filter(id => typeof id === 'string' && id !== ''))]
+  }
+
+  /**
+   * Existing ordinary conversations that can own independent policy. Workspace
+   * membership comes from the workspace registry; persisted conversation
+   * documents are included as a fallback so saved-but-not-live conversations
+   * can still be synchronized explicitly.
+   */
+  async function normalConversationTargets(workspaceId) {
+    const candidates = new Map()
+    for (const workspace of safeWorkspaces(ctx)) {
+      for (const id of idsOf(workspace)) candidates.set(id, workspace.id)
+    }
+    try {
+      const sessionService = service('sessions')
+      if (typeof sessionService?.list === 'function') {
+        const live = sessionService.list()
+        if (Array.isArray(live)) {
+          for (const item of live) {
+            const id = typeof item?.id === 'string' ? item.id : item?.header?.id
+            if (typeof id === 'string' && id !== '' && !candidates.has(id)) candidates.set(id, undefined)
+          }
+        }
+      }
+    } catch {}
+    try {
+      for (const { id } of await store.listNamed('conversation')) {
+        if (!candidates.has(id)) candidates.set(id, undefined)
+      }
+    } catch {}
+
+    const targets = []
+    for (const [id, workspace] of candidates) {
+      const header = await getHeader(id)
+      if (!header) continue
+      const logical = await resolveLogicalSession(id, getHeader)
+      if (logical.followsParent || logical.sessionId !== id) continue
+      if (workspaceId !== undefined && workspace !== workspaceId) continue
+      targets.push({ id, workspaceId: workspace })
+    }
+    return targets.sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  async function setHoldIfUnset(kind, id, key, value) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const doc = await store.read(kind, id)
+      if (entryModeOf(doc, key) !== null) return false
+      try {
+        const result = await store.setEntry(kind, id, key, { mode: 'hold', value }, doc.revision)
+        return result.changed
+      } catch (error) {
+        if (!(error instanceof PolicyConflictError) || attempt === 3) throw error
+      }
+    }
+    return false
+  }
+
+  /** Freeze rows that would otherwise fall back to the global value we are changing. */
+  async function freezeGlobalFollowers(key, oldValue) {
+    if (autoSyncState) return
+    for (const workspaceId of knownWorkspaceIds()) {
+      await setHoldIfUnset('workspace', workspaceId, key, oldValue)
+    }
+    const targets = await normalConversationTargets()
+    for (const target of targets) {
+      if (target.workspaceId !== undefined) continue
+      await setHoldIfUnset('conversation', target.id, key, oldValue)
+    }
+  }
+
+  /** Freeze conversations that would otherwise fall back to the workspace value we are changing. */
+  async function freezeWorkspaceFollowers(workspaceId, key, oldValue) {
+    if (autoSyncState || typeof workspaceId !== 'string' || workspaceId === '') return
+    for (const target of await normalConversationTargets(workspaceId)) {
+      await setHoldIfUnset('conversation', target.id, key, oldValue)
+    }
+  }
+
   async function handleInventory(req, res) {
     if (req.method !== 'GET') {
       res.writeHead(405, { allow: 'GET' })
@@ -1275,6 +1428,7 @@ export function apply(ctx, config) {
       return
     }
     try {
+      await ensureAutoSyncState()
       const body = await readJson(req)
       const scope = await resolveScope(body.kind, typeof body.id === 'string' && body.id !== '' ? body.id : undefined)
       const key = body.capabilityKey
@@ -1379,16 +1533,16 @@ export function apply(ctx, config) {
 
       const policyKind = policyScopeKind(scope)
       const policyId = policyScopeId(scope)
-      const currentDoc = await store.read(policyKind, policyId)
-      if (policyKind !== 'global') {
-        // Observe ancestor layers too: a degraded global/workspace document
-        // makes every scope reading it read-only until repaired.
-        await loadDocs(scope.workspaceId, conversationIdForScope(scope))
-      }
+      const scopeDocs = await loadDocs(scope.workspaceId, conversationIdForScope(scope))
+      const currentDoc = policyKind === 'global'
+        ? scopeDocs.global
+        : policyKind === 'workspace'
+          ? scopeDocs.workspace
+          : (scopeDocs.conversation ?? scopeDocs.workspace ?? scopeDocs.global)
       if (degradedForScope(scope) !== undefined) {
         throw new PolicyError('policy-degraded', 'policy is read-only until the damaged document recovers or is reset', 409)
       }
-      const existsAtThisScope = Object.hasOwn(currentDoc.entries, key)
+      const existsAtThisScope = isPinnedEntry(currentDoc.entries[key])
       if (value !== null) {
         const inventory = await buildInventory(scope, {
           kinds: new Set([key.startsWith('skill:') ? 'skill' : 'mcp']),
@@ -1397,22 +1551,189 @@ export function apply(ctx, config) {
         if (!item) throw new PolicyError('capability-not-found', 'capability is not present in this scope', 404)
         if (!item.controllable) throw new PolicyError('capability-read-only', 'this capability source is not controllable')
       } else if (!existsAtThisScope) {
-        throw new PolicyError('decision-not-found', 'there is no override to remove at this scope', 404)
+        throw new PolicyError('decision-not-found', 'there is no pinned decision to release at this scope', 404)
       }
-      const result = await store.set(policyKind, policyId, key, value, expectedRevision)
+
+      const currentResolution = resolveCapability(key, scopeDocs, { autoSync: autoSyncState })
+      let entry
+      if (policyKind === 'global') {
+        if (!autoSyncState) await freezeGlobalFollowers(key, currentResolution.value)
+        entry = value
+      } else {
+        if (policyKind === 'workspace' && !autoSyncState) {
+          await freezeWorkspaceFollowers(scope.id, key, currentResolution.value)
+        }
+        if (value === null) {
+          if (autoSyncState) {
+            entry = null
+          } else {
+            // Releasing a pin while auto-sync is off creates a fresh HOLD
+            // snapshot at the parent's current effective value.
+            const parent = resolveCapability(key, {
+              global: scopeDocs.global,
+              workspace: scopeDocs.workspace,
+            }, { autoSync: autoSyncState })
+            entry = {
+              mode: 'hold',
+              value: policyKind === 'workspace' ? parent.layers.global : parent.value,
+            }
+          }
+        } else {
+          entry = { mode: 'pin', value, origin: 'local' }
+        }
+      }
+      const result = await store.setEntry(policyKind, policyId, key, entry, expectedRevision)
       if (result.changed) {
         if (key.startsWith('skill:')) {
           invalidateSkillControls()
-          // dsh-client-ui-skill caches skills/list per Session and only clears
-          // it on this forwarded Host event. Hiding a Skill is already applied
-          // by the plugin's `/` filter, so the broadcast is only needed when a
-          // Skill may become visible again (on or inherit).
           if (value !== false) emitPluginManagerChanged()
         } else if (key.startsWith('mcp:')) {
           await queueMcpRefresh()
         }
       }
-      responseJson(res, 200, { ok: true, changed: result.changed, revision: result.revision })
+      responseJson(res, 200, {
+        ok: true,
+        changed: result.changed,
+        revision: result.revision,
+        autoSync: autoSyncState,
+        mode: policyKind === 'global' ? 'root' : entryModeOf(result.doc, key) ?? 'follow',
+      })
+    } catch (error) {
+      sendError(res, error)
+    }
+  }
+
+  async function applyManualTarget(kind, id, key, value, mode) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let doc
+      try {
+        doc = await store.read(kind, id)
+      } catch (error) {
+        return { id, status: 'failed', message: error instanceof Error ? error.message : String(error) }
+      }
+      const raw = doc.entries[key]
+      const currentMode = entryModeOf(doc, key)
+      if (mode === 'sync' && currentMode === 'pin') return { id, status: 'skipped-pin' }
+      if (currentMode === 'hold' && raw?.value === value) return { id, status: 'unchanged' }
+      const origin = mode === 'force' ? 'force' : 'sync'
+      try {
+        const result = await store.setEntry(kind, id, key, { mode: 'hold', value, origin }, doc.revision)
+        return {
+          id,
+          status: currentMode === 'pin' ? 'cleared-pin' : (result.changed ? 'updated' : 'unchanged'),
+        }
+      } catch (error) {
+        if (error instanceof PolicyConflictError) {
+          if (attempt === 0) continue
+          return { id, status: 'conflict', revision: error.revision }
+        }
+        return { id, status: 'failed', message: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    return { id, status: 'conflict' }
+  }
+
+  /**
+   * Manual publish from an upper scope while plugin auto-sync is off.
+   * `sync` updates only non-pinned HOLD snapshots; `force` overwrites every
+   * target and clears any PIN ownership. Each target is independently guarded
+   * by its document revision and reported in the result list.
+   */
+  async function handleSync(req, res) {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { allow: 'POST' })
+      res.end()
+      return
+    }
+    if (req.headers['x-dsh-capability-manager'] !== '1') {
+      responseJson(res, 403, { error: 'missing-capability-manager-header' })
+      return
+    }
+    try {
+      await ensureAutoSyncState()
+      const body = await readJson(req)
+      if (autoSyncState) throw new PolicyError('auto-sync-enabled', '关闭插件设置中的自动同步后才能手动同步', 409)
+      const mode = body.mode
+      if (mode !== 'sync' && mode !== 'force') throw new PolicyError('invalid-sync-mode', 'mode must be sync or force')
+      const kind = body.kind
+      if (kind !== 'global' && kind !== 'workspace') throw new PolicyError('invalid-sync-source', 'only global or workspace can synchronize downward')
+      const sourceScope = await resolveScope(kind, typeof body.id === 'string' && body.id !== '' ? body.id : undefined)
+      const key = body.capabilityKey
+      if (typeof key !== 'string' || !isCapabilityKey(key)) throw new PolicyError('invalid-capability', 'invalid capability key')
+      const targets = Array.isArray(body.targets) ? [...new Set(body.targets.filter(target => typeof target === 'string'))] : []
+      if (targets.length === 0) throw new PolicyError('target-required', '至少选择一个同步目标')
+      if (kind === 'workspace' && targets.some(target => target !== 'conversations')) {
+        throw new PolicyError('invalid-sync-target', '工作区只能同步到本工作区所有对话')
+      }
+      if (targets.some(target => target !== 'workspaces' && target !== 'conversations')) {
+        throw new PolicyError('invalid-sync-target', 'unknown sync target')
+      }
+      if (!Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 0) {
+        throw new PolicyError('invalid-revision', 'expectedRevision must be a non-negative integer')
+      }
+      const policyKind = policyScopeKind(sourceScope)
+      const policyId = policyScopeId(sourceScope)
+      const docs = await loadDocs(sourceScope.workspaceId, undefined)
+      const sourceDoc = policyKind === 'global' ? docs.global : docs.workspace
+      if (sourceDoc.revision !== body.expectedRevision) throw new PolicyConflictError(sourceDoc.revision)
+      if (degradedForScope(sourceScope) !== undefined) {
+        throw new PolicyError('policy-degraded', 'policy is read-only until the damaged document recovers or is reset', 409)
+      }
+      const inventory = await buildInventory(sourceScope, {
+        kinds: new Set([key.startsWith('skill:') ? 'skill' : 'mcp']),
+      })
+      const item = inventory.items.find(candidate => candidate.key === key)
+      if (!item) throw new PolicyError('capability-not-found', 'capability is not present in this scope', 404)
+      if (!item.controllable) throw new PolicyError('capability-read-only', 'this capability source is not controllable')
+      const value = item.effective === true
+
+      const work = []
+      if (kind === 'global' && targets.includes('workspaces')) {
+        for (const workspaceId of knownWorkspaceIds()) work.push({ kind: 'workspace', id: workspaceId })
+      }
+      if (kind === 'global' && targets.includes('conversations')) {
+        for (const conversation of await normalConversationTargets()) {
+          work.push({ kind: 'conversation', id: conversation.id })
+        }
+      }
+      if (kind === 'workspace') {
+        for (const conversation of await normalConversationTargets(sourceScope.id)) {
+          work.push({ kind: 'conversation', id: conversation.id })
+        }
+      }
+
+      const results = []
+      let changed = 0
+      for (const target of work) {
+        const result = await applyManualTarget(target.kind, target.id, key, value, mode)
+        if (result.status === 'updated' || result.status === 'cleared-pin') changed += 1
+        results.push({ ...result, kind: target.kind })
+      }
+      if (changed > 0) {
+        if (key.startsWith('skill:')) {
+          invalidateSkillControls()
+          emitPluginManagerChanged()
+        } else if (key.startsWith('mcp:')) {
+          await queueMcpRefresh()
+        }
+      }
+      const summary = {
+        updated: results.filter(entry => entry.status === 'updated').length,
+        clearedPin: results.filter(entry => entry.status === 'cleared-pin').length,
+        unchanged: results.filter(entry => entry.status === 'unchanged').length,
+        skippedPin: results.filter(entry => entry.status === 'skipped-pin').length,
+        conflict: results.filter(entry => entry.status === 'conflict').length,
+        failed: results.filter(entry => entry.status === 'failed').length,
+      }
+      responseJson(res, 200, {
+        ok: summary.conflict === 0 && summary.failed === 0,
+        partial: summary.conflict > 0 || summary.failed > 0,
+        changed: changed > 0,
+        mode,
+        sourceValue: value,
+        results,
+        summary,
+      })
     } catch (error) {
       sendError(res, error)
     }
@@ -1529,6 +1850,7 @@ export function apply(ctx, config) {
 
   async function refreshAgentMcp(state, catalog) {
     if (disposed || !agentStates.has(state.agent)) return
+    await ensureAutoSyncState()
     const toolsService = getFrom(state.agent?.ctx, 'tools')
     if (typeof toolsService?.restrict !== 'function') return
     const serverNames = catalog.map(entry => entry.name)
@@ -1538,7 +1860,7 @@ export function apply(ctx, config) {
       const scope = await resolveAgentScope(state.agent)
       const docs = await loadDocs(scope.workspaceId, scope.ignoreConversation ? undefined : scope.sessionId)
       for (const entry of gateable) {
-        if (!resolveEffective(entry.key, docs).value) hidden.add(entry.name)
+        if (!resolveCapability(entry.key, docs, { autoSync: autoSyncState }).value) hidden.add(entry.name)
       }
     } catch (error) {
       warn('MCP policy read failed; failing closed for locally controllable servers', error)
@@ -1686,6 +2008,7 @@ export function apply(ctx, config) {
       ctx.webServer.register({ kind: 'exact', path: API.skillContent, auth: 'required', handler: (req, res) => { void handleSkillContent(req, res) } }),
       ctx.webServer.register({ kind: 'exact', path: API.mcpConfig, auth: 'required', handler: (req, res) => { void handleMcpConfig(req, res) } }),
       ctx.webServer.register({ kind: 'exact', path: API.openLocation, auth: 'required', handler: (req, res) => { void handleOpenLocation(req, res) } }),
+      ctx.webServer.register({ kind: 'exact', path: API.sync, auth: 'required', handler: (req, res) => { void handleSync(req, res) } }),
       ctx.webServer.register({
         kind: 'exact',
         path: API.health,
@@ -1696,7 +2019,7 @@ export function apply(ctx, config) {
             res.end()
             return
           }
-          responseJson(res, 200, { ok: true, name, version: '0.4.1' })
+          responseJson(res, 200, { ok: true, name, version: '0.5.7' })
         },
       }),
     ]
@@ -1732,6 +2055,9 @@ export function apply(ctx, config) {
     listen('plugin-manager/changed', () => {
       if (internalPluginChangeDepth === 0) void queueMcpRefresh()
     })
+    listen('app-boot/config-reload', () => {
+      void ensureAutoSyncState().catch(() => {})
+    })
     for (const agent of safeAgents(ctx)) setupAgent(agent)
     return () => {
       for (const off of offs) {
@@ -1742,6 +2068,29 @@ export function apply(ctx, config) {
       cleanupAllAgents()
     }
   }, 'capability-manager: agent lifecycle')
+
+  ctx.effect(() => {
+    if (typeof ctx.inject !== 'function') return () => {}
+    let fiber
+    try {
+      fiber = ctx.inject(['settings'], child => {
+        let off
+        try {
+          off = child.on?.('settings/document-updated', () => {
+            void ensureAutoSyncState().catch(() => {})
+          })
+        } catch {}
+        child.effect?.(() => () => {
+          try { off?.() } catch {}
+        })
+      })
+    } catch (error) {
+      warn('settings change subscription failed', error)
+    }
+    return () => {
+      try { fiber?.dispose?.() } catch {}
+    }
+  }, 'capability-manager: settings change subscription')
 
   ctx.effect(() => {
     try {

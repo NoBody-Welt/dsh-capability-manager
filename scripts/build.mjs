@@ -10,6 +10,7 @@ await build({
   format: 'cjs',
   platform: 'browser',
   target: ['es2022'],
+  charset: 'utf8',
   jsx: 'transform',
   jsxFactory: 'React.createElement',
   jsxFragment: 'React.Fragment',

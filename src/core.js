@@ -4,10 +4,12 @@ import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-export const POLICY_VERSION = 1
+export const POLICY_VERSION = 2
 export const SCOPE_KINDS = Object.freeze(['global', 'workspace', 'conversation'])
 export const DATA_DIRECTORY = 'capability-manager'
 const LEGACY_DATA_DIRECTORY = 'capability-center'
+export const ENTRY_MODES = Object.freeze(['hold', 'pin'])
+const ENTRY_ORIGINS = new Set(['local', 'sync', 'force'])
 
 export class PolicyError extends Error {
   constructor(code, message, status = 400) {
@@ -61,14 +63,36 @@ function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function normalizeEntry(raw, kind, label, key) {
+  if (raw === null || raw === undefined) return null
+  if (kind === 'global' || (kind === undefined && typeof raw === 'boolean')) {
+    if (typeof raw !== 'boolean') throw new PolicyCorruptError(`${label}: global entry ${key} must be boolean`)
+    return raw
+  }
+  if (typeof raw === 'boolean') {
+    // v1 lower-scope booleans were explicit decisions. They become local pins
+    // and must never be silently discarded during the read migration.
+    return { mode: 'pin', value: raw, origin: 'local' }
+  }
+  if (!isPlainObject(raw)) throw new PolicyCorruptError(`${label}: entry ${key} has an invalid shape`)
+  if (!ENTRY_MODES.includes(raw.mode)) throw new PolicyCorruptError(`${label}: entry ${key} has an invalid mode`)
+  if (typeof raw.value !== 'boolean') throw new PolicyCorruptError(`${label}: entry ${key} value must be boolean`)
+  const entry = { mode: raw.mode, value: raw.value }
+  if (raw.origin !== undefined) {
+    if (!ENTRY_ORIGINS.has(raw.origin)) throw new PolicyCorruptError(`${label}: entry ${key} has an invalid origin`)
+    entry.origin = raw.origin
+  }
+  return entry
+}
+
 /**
- * Validate a policy document loaded from disk. Unknown capability keys are
- * rejected rather than silently ignored: a malformed document must never turn
- * an explicit "off" into an implicit inherit.
+ * Validate a policy document and lift v1 documents into the in-memory v2
+ * shape. Unknown capability keys and malformed entries are rejected. A v1
+ * file is written as v2 only on the next successful mutation.
  */
-export function validatePolicyDocument(raw, label = 'policy document') {
+export function validatePolicyDocument(raw, label = 'policy document', kind) {
   if (!isPlainObject(raw)) throw new PolicyCorruptError(`${label}: expected an object`)
-  if (raw.version !== POLICY_VERSION) {
+  if (raw.version !== 1 && raw.version !== POLICY_VERSION) {
     throw new PolicyCorruptError(`${label}: unsupported version ${String(raw.version)}`)
   }
   if (!Number.isSafeInteger(raw.revision) || raw.revision < 0) {
@@ -78,39 +102,125 @@ export function validatePolicyDocument(raw, label = 'policy document') {
   const entries = {}
   for (const [key, value] of Object.entries(raw.entries)) {
     if (!isCapabilityKey(key)) throw new PolicyCorruptError(`${label}: invalid capability key`)
-    if (typeof value !== 'boolean') throw new PolicyCorruptError(`${label}: entry ${key} must be boolean`)
-    entries[key] = value
+    const entry = normalizeEntry(value, kind, label, key)
+    if (entry !== null) entries[key] = entry
   }
   return { version: POLICY_VERSION, revision: raw.revision, entries }
 }
 
+function modeOfRaw(raw) {
+  if (typeof raw === 'boolean') return 'pin'
+  if (isPlainObject(raw) && ENTRY_MODES.includes(raw.mode)) return raw.mode
+  return null
+}
+
 export function decisionAt(kind, key, doc) {
-  if (kind === 'global') {
-    return Object.hasOwn(doc.entries, key) ? doc.entries[key] : true
-  }
-  return Object.hasOwn(doc.entries, key) ? doc.entries[key] : null
+  const raw = doc?.entries?.[key]
+  if (kind === 'global') return typeof raw === 'boolean' ? raw : true
+  if (typeof raw === 'boolean') return raw
+  return modeOfRaw(raw) === 'pin' ? raw.value : null
+}
+
+/** Stored relation of one lower-scope entry: pin, hold, or null (follow). */
+export function entryModeOf(doc, key) {
+  return modeOfRaw(doc?.entries?.[key])
+}
+
+export function pinnedValueOf(doc, key) {
+  const raw = doc?.entries?.[key]
+  if (typeof raw === 'boolean') return raw
+  return modeOfRaw(raw) === 'pin' ? raw.value : null
+}
+
+export function holdValueOf(doc, key) {
+  const raw = doc?.entries?.[key]
+  return modeOfRaw(raw) === 'hold' ? raw.value : null
+}
+
+export function isPinnedEntry(entry) {
+  return modeOfRaw(entry) === 'pin'
 }
 
 /**
- * Resolve one capability through the fixed hierarchy:
- * conversation explicit -> workspace explicit -> global default (true).
+ * Resolve one capability while distinguishing ownership: pin wins; otherwise
+ * auto-sync on follows the parent live, while auto-sync off reads the last-sync
+ * snapshot. A missing snapshot during auto-off falls back to the parent value.
+ * Host freezes rows before parent mutations so that fallback stays stable.
  */
-export function resolveEffective(key, { global, workspace, conversation } = {}) {
+export function resolveCapability(key, { global, workspace, conversation } = {}, options = {}) {
+  const autoSync = options.autoSync !== false
   const globalDoc = global ?? emptyPolicy()
-  const w = workspace && Object.hasOwn(workspace.entries, key) ? workspace.entries[key] : null
-  const c = conversation && Object.hasOwn(conversation.entries, key) ? conversation.entries[key] : null
-  const g = Object.hasOwn(globalDoc.entries, key) ? globalDoc.entries[key] : true
-  const effective = c !== null ? c : w !== null ? w : g
-  const source = c !== null ? 'conversation' : w !== null ? 'workspace' : 'global'
+  const g = decisionAt('global', key, globalDoc)
+  const wRawMode = entryModeOf(workspace, key)
+  let wMode
+  let wValue
+  let wSource
+  if (wRawMode === 'pin') {
+    wMode = 'pin'
+    wValue = pinnedValueOf(workspace, key)
+    wSource = 'workspace'
+  } else if (autoSync) {
+    wMode = 'follow'
+    wValue = g
+    wSource = 'global'
+  } else {
+    wMode = 'hold'
+    wValue = wRawMode === 'hold' ? holdValueOf(workspace, key) : g
+    wSource = 'workspace'
+  }
+
+  const cRawMode = entryModeOf(conversation, key)
+  const hasConversation = conversation !== undefined
+  let mode
+  let value
+  let source
+  if (hasConversation) {
+    if (cRawMode === 'pin') {
+      mode = 'pin'
+      value = pinnedValueOf(conversation, key)
+      source = 'conversation'
+    } else if (autoSync) {
+      mode = 'follow'
+      value = wValue
+      source = wSource
+    } else {
+      mode = 'hold'
+      value = cRawMode === 'hold' ? holdValueOf(conversation, key) : wValue
+      source = 'conversation'
+    }
+  } else if (workspace !== undefined) {
+    mode = wMode
+    value = wValue
+    source = wSource
+  } else {
+    mode = 'root'
+    value = g
+    source = 'global'
+  }
+
   return {
-    value: effective,
+    value,
     source,
     layers: {
       global: g,
-      workspace: w,
-      conversation: c,
+      workspace: pinnedValueOf(workspace, key),
+      conversation: pinnedValueOf(conversation, key),
     },
+    mode,
+    states: {
+      global: 'root',
+      workspace: wMode,
+      conversation: cRawMode === 'pin' ? 'pin' : (autoSync ? 'follow' : 'hold'),
+    },
+    parentValue: hasConversation ? wValue : g,
+    autoSync,
   }
+}
+
+/** Legacy projection retained for callers needing only value/source/layers. */
+export function resolveEffective(key, sources = {}, options = {}) {
+  const resolved = resolveCapability(key, sources, { autoSync: true, ...options })
+  return { value: resolved.value, source: resolved.source, layers: resolved.layers }
 }
 
 export function isChildConversationOrigin(origin) {
@@ -219,9 +329,10 @@ export function migrateLegacyDataHome(home = process.env.DSH_HOME?.trim() || joi
 }
 
 /**
- * Versioned, per-scope JSON policy store. Reads are lock-free; mutations are
- * serialized and compare-and-set on the document revision. Writes go through a
- * sibling temp file, fsync, and rename.
+ * Versioned, per-scope JSON policy store. v1 documents are lifted in memory on
+ * read and persisted as v2 on the next successful mutation. Mutations remain
+ * serialized and compare-and-set on the document revision, with sibling temp
+ * file + fsync + rename writes and last-good degradation.
  */
 export class PolicyStore {
   constructor(options = {}) {
@@ -263,16 +374,15 @@ export class PolicyStore {
     } catch {
       throw new PolicyCorruptError(`policy document is not valid JSON: ${file}`)
     }
-    return validatePolicyDocument(raw, file)
+    return validatePolicyDocument(raw, file, kind)
   }
 
   /**
    * Read one policy document. A valid document becomes the scope's last-good
-   * snapshot. If a later read fails (corruption, permissions, transient I/O)
-   * while a last-good snapshot exists, that snapshot is returned and the
-   * scope is marked degraded (read-only in the UI) until a valid read or an
-   * explicit repair succeeds. A cold scope with no valid snapshot still throws,
-   * so a damaged file is never silently treated as an empty/inherited policy.
+   * snapshot. If a later read fails while a last-good snapshot exists, that
+   * snapshot is returned and the scope is marked degraded (read-only in the
+   * UI) until a valid read or an explicit repair succeeds. A cold scope with
+   * no valid snapshot still throws.
    */
   async read(kind, id) {
     const file = this.fileFor(kind, id)
@@ -310,8 +420,8 @@ export class PolicyStore {
     return this.degradedScopes.get(file)
   }
 
-  async list(kind) {
-    if (kind === 'global') return [await this.read('global')]
+  async listNamed(kind) {
+    if (kind === 'global') return [{ id: undefined, doc: await this.read('global') }]
     if (kind !== 'workspace' && kind !== 'conversation') {
       throw new PolicyError('invalid-scope', `unknown scope ${String(kind)}`)
     }
@@ -327,13 +437,17 @@ export class PolicyStore {
     for (const name of names.sort()) {
       if (!name.endsWith('.json')) continue
       const id = decodeURIComponent(name.slice(0, -'.json'.length))
-      docs.push(await this.read(kind, id))
+      docs.push({ id, doc: await this.read(kind, id) })
     }
     return docs
   }
 
+  async list(kind) {
+    return (await this.listNamed(kind)).map(entry => entry.doc)
+  }
+
   async counts() {
-    const readValid = async kind => {
+    const countValid = async kind => {
       const dir = join(this.dir, kind === 'workspace' ? 'workspaces' : 'conversations')
       let names
       try {
@@ -349,21 +463,21 @@ export class PolicyStore {
         try {
           docs.push(await this.read(kind, id))
         } catch (error) {
-          // A damaged unrelated scope must not make every other scope's
-          // inventory or its override counts unusable. Its own scope still
-          // fails explicitly when opened.
           if (error instanceof PolicyCorruptError) continue
           throw error
         }
       }
       return docs
     }
-    const workspaces = await readValid('workspace')
-    const conversations = await readValid('conversation')
+    const workspaces = await countValid('workspace')
+    const conversations = await countValid('conversation')
     const tally = docs => {
       const counts = new Map()
       for (const doc of docs) {
-        for (const key of Object.keys(doc.entries)) counts.set(key, (counts.get(key) ?? 0) + 1)
+        for (const [key, entry] of Object.entries(doc.entries)) {
+          if (entry?.mode !== 'pin') continue
+          counts.set(key, (counts.get(key) ?? 0) + 1)
+        }
       }
       return counts
     }
@@ -375,9 +489,63 @@ export class PolicyStore {
     }
   }
 
+  #enqueue(task) {
+    const run = this.lock.then(task, task)
+    this.lock = run.then(() => undefined, () => undefined)
+    return run
+  }
+
   /**
-   * Persist one decision. For global scopes `value` must be boolean. For lower
-   * scopes `null` removes the entry and restores inheritance.
+   * Generic serialized mutation for one scope document. `updater` receives a
+   * shallow copy of entries and may mutate it or return a replacement object.
+   */
+  mutate(kind, id, updater, expectedRevision) {
+    if (!SCOPE_KINDS.includes(kind)) return Promise.reject(new PolicyError('invalid-scope', `unknown scope ${String(kind)}`))
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      return Promise.reject(new PolicyError('invalid-revision', 'expectedRevision must be a non-negative integer'))
+    }
+    const task = async () => {
+      const current = await this.read(kind, id)
+      if (this.degradedScopes.has(this.fileFor(kind, id))) {
+        throw new PolicyError('policy-degraded', 'policy document is read-only until the damaged source recovers or is reset', 409)
+      }
+      if (current.revision !== expectedRevision) throw new PolicyConflictError(current.revision)
+      const draft = { ...current.entries }
+      const result = updater(draft, current)
+      const entries = result && typeof result === 'object' && result.entries ? result.entries : draft
+      const changed = JSON.stringify(entries) !== JSON.stringify(current.entries)
+      if (!changed) return { changed: false, revision: current.revision, doc: current }
+      const next = validatePolicyDocument({
+        version: POLICY_VERSION,
+        revision: current.revision + 1,
+        entries,
+      }, this.fileFor(kind, id), kind)
+      await this.#write(kind, id, next)
+      return { changed: true, revision: next.revision, doc: next }
+    }
+    return this.#enqueue(task)
+  }
+
+  setEntry(kind, id, key, entry, expectedRevision) {
+    if (!SCOPE_KINDS.includes(kind)) return Promise.reject(new PolicyError('invalid-scope', `unknown scope ${String(kind)}`))
+    if (!isCapabilityKey(key)) return Promise.reject(new PolicyError('invalid-capability', 'invalid capability key'))
+    let normalized
+    try {
+      normalized = normalizeEntry(entry, kind, 'policy update', key)
+    } catch (error) {
+      return Promise.reject(new PolicyError('invalid-entry', error instanceof Error ? error.message : String(error), 400))
+    }
+    return this.mutate(kind, id, entries => {
+      if (normalized === null) delete entries[key]
+      else entries[key] = normalized
+    }, expectedRevision)
+  }
+
+  /**
+   * Legacy boolean/null operation. For compatibility tests and simple callers:
+   * global writes a root boolean; lower-scope booleans write a local pin; null
+   * removes the lower entry. Removing is an explicit operation; ordinary
+   * toggling never derives it from equality with a parent value.
    */
   set(kind, id, key, value, expectedRevision) {
     if (!SCOPE_KINDS.includes(kind)) return Promise.reject(new PolicyError('invalid-scope', `unknown scope ${String(kind)}`))
@@ -391,26 +559,48 @@ export class PolicyStore {
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
       return Promise.reject(new PolicyError('invalid-revision', 'expectedRevision must be a non-negative integer'))
     }
+    const entry = kind === 'global'
+      ? value
+      : value === null ? null : { mode: 'pin', value, origin: 'local' }
+    return this.setEntry(kind, id, key, entry, expectedRevision)
+  }
 
-    const task = async () => {
-      const current = await this.read(kind, id)
-      if (this.degradedScopes.has(this.fileFor(kind, id))) {
-        throw new PolicyError('policy-degraded', 'policy document is read-only until the damaged source recovers or is reset', 409)
+  /**
+   * Remove every HOLD snapshot from workspace and conversation documents.
+   * Called when the plugin-level auto-sync setting changes direction. Pinned
+   * entries are untouched; conflicts are retried against the latest revision.
+   */
+  async clearHolds() {
+    let cleared = 0
+    for (const kind of ['workspace', 'conversation']) {
+      let docs
+      try {
+        docs = await this.listNamed(kind)
+      } catch {
+        continue
       }
-      if (current.revision !== expectedRevision) throw new PolicyConflictError(current.revision)
-      const entries = { ...current.entries }
-      if (value === null) delete entries[key]
-      else entries[key] = value
-      const changed = JSON.stringify(entries) !== JSON.stringify(current.entries)
-      if (!changed) return { changed: false, revision: current.revision, doc: current }
-      const next = { version: POLICY_VERSION, revision: current.revision + 1, entries }
-      await this.#write(kind, id, next)
-      return { changed: true, revision: next.revision, doc: next }
+      for (const item of docs) {
+        let revision = item.doc.revision
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const hasHold = Object.values(item.doc.entries).some(entry => entry?.mode === 'hold')
+          if (!hasHold) break
+          try {
+            const result = await this.mutate(kind, item.id, entries => {
+              for (const [key, entry] of Object.entries(entries)) {
+                if (entry?.mode === 'hold') delete entries[key]
+              }
+            }, revision)
+            if (result.changed) cleared += 1
+            break
+          } catch (error) {
+            if (!(error instanceof PolicyConflictError) || attempt === 3) break
+            revision = error.revision
+            item.doc = await this.read(kind, item.id)
+          }
+        }
+      }
     }
-
-    const run = this.lock.then(task, task)
-    this.lock = run.then(() => undefined, () => undefined)
-    return run
+    return { cleared }
   }
 
   /**
@@ -433,9 +623,7 @@ export class PolicyStore {
       await this.#write(kind, id, next)
       return { changed: true, revision: next.revision, doc: next }
     }
-    const run = this.lock.then(task, task)
-    this.lock = run.then(() => undefined, () => undefined)
-    return run
+    return this.#enqueue(task)
   }
 
   async #write(kind, id, doc) {

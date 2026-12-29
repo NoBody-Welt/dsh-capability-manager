@@ -109,13 +109,13 @@ test('store: compare-and-set persists scoped values independently and restores i
   assert.equal(c.revision, 1)
 
   assert.equal((await store.read('global')).entries[key], false)
-  assert.equal((await store.read('workspace', 'ws-a')).entries[key], true)
-  assert.equal((await store.read('conversation', 's-1')).entries[key], true)
+  assert.deepEqual((await store.read('workspace', 'ws-a')).entries[key], { mode: 'pin', value: true, origin: 'local' })
+  assert.deepEqual((await store.read('conversation', 's-1')).entries[key], { mode: 'pin', value: true, origin: 'local' })
 
   const cleared = await store.set('conversation', 's-1', key, null, 1)
   assert.equal(cleared.revision, 2)
   assert.equal(Object.hasOwn(cleared.doc.entries, key), false)
-  assert.equal((await store.read('workspace', 'ws-a')).entries[key], true)
+  assert.deepEqual((await store.read('workspace', 'ws-a')).entries[key], { mode: 'pin', value: true, origin: 'local' })
 
   const counts = await store.counts()
   assert.equal(counts.workspace(key), 1)
@@ -204,9 +204,9 @@ test('store: written document is valid JSON with the expected revision', async (
   await store.set('workspace', 'space with spaces', skillKey('a-skill'), false, 0)
   const file = join(dir, 'v1', 'workspaces', `${encodeURIComponent('space with spaces')}.json`)
   const parsed = JSON.parse(await readFile(file, 'utf8'))
-  assert.equal(parsed.version, 1)
+  assert.equal(parsed.version, 2)
   assert.equal(parsed.revision, 1)
-  assert.equal(parsed.entries['skill:a-skill'], false)
+  assert.deepEqual(parsed.entries['skill:a-skill'], { mode: 'pin', value: false, origin: 'local' })
 })
 
 test('logical conversation follows child origins to the nearest ordinary ancestor', async () => {

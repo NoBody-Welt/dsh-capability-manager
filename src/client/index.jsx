@@ -4,6 +4,7 @@ import {
   V2Page,
   V2OverlayHost,
   V2ConversationButton,
+  CapabilitySettingsCard,
   openOverlay as openV2Overlay,
   closeOverlay as closeV2Overlay,
   subscribeOverlay as subscribeV2Overlay,
@@ -692,6 +693,26 @@ function ConversationCapabilityButton({ sessionId }) {
 }
 
 export function apply(ctx) {
+  let configForms
+  try { configForms = typeof ctx.get === 'function' ? ctx.get('configForms') : undefined } catch {}
+  const getConfigForms = () => configForms
+  ctx.effect(() => {
+    if (typeof ctx.inject !== 'function') return () => {}
+    let handle
+    try {
+      handle = ctx.inject(['configForms'], scoped => {
+        configForms = scoped.configForms
+        return () => {
+          if (configForms === scoped.configForms) configForms = undefined
+        }
+      })
+    } catch {}
+    return () => {
+      try { handle?.dispose?.() } catch {}
+      configForms = undefined
+    }
+  }, 'capability-manager: config forms')
+
   ctx.effect(() => {
     if (typeof document === 'undefined') return () => {}
     const style = document.createElement('style')
@@ -719,6 +740,14 @@ export function apply(ctx) {
     id: 'capability-manager-overlay',
     order: 1000,
   }, OverlayHost)), 'capability-manager: overlay')
+
+  ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+    name: 'plugins.bundle.config',
+    key: '@nobody-welt/dsh-capability-manager',
+  }, ownerProps => {
+    if (ownerProps?.view === 'summary') return null
+    return <CapabilitySettingsCard getForms={getConfigForms} />
+  })), 'capability-manager: plugin settings card')
 
   ctx.effect(() => ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
@@ -805,7 +834,12 @@ export function apply(ctx) {
     const remote = ctx.get('remote')
     if (typeof remote?.$on !== 'function') return () => {}
     try {
-      const off = remote.$on('plugin-manager/changed', () => bumpPolicyEpoch())
+      const off = remote.$on('plugin-manager/changed', () => {
+        bumpPolicyEpoch()
+        try {
+          if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(POLICY_EVENT))
+        } catch {}
+      })
       return typeof off === 'function' ? off : () => {}
     } catch {
       return () => {}

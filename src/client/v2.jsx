@@ -84,11 +84,12 @@ function setHideReadOnlyPreference(next) {
 }
 
 function notifyPolicyChanged() {
+  if (typeof window === 'undefined') return
   try {
-    if (typeof window !== 'undefined') {
+    try {
       window.localStorage.setItem(POLICY_EPOCH_KEY, `${Date.now()}:${Math.random()}`)
-      window.dispatchEvent(new CustomEvent(POLICY_EVENT))
-    }
+    } catch {}
+    window.dispatchEvent(new CustomEvent(POLICY_EVENT))
   } catch {}
 }
 
@@ -170,6 +171,12 @@ async function openSkillLocation(kind, id, capabilityKey, targetId, action) {
   return apiRequest('open-location', { method: 'POST', body: payload })
 }
 
+async function syncCapability(kind, id, capabilityKey, mode, targets, expectedRevision) {
+  const payload = { kind, capabilityKey, mode, targets, expectedRevision }
+  if (kind !== 'global') payload.id = id
+  return apiRequest('sync', { method: 'POST', body: payload })
+}
+
 // ── CSS ─────────────────────────────────────────────────────────────────────
 export const V2_CSS = `
 .dsh-cm2-page { height:100%; overflow:auto; background:var(--dsw-alias-bg-base); color:var(--dsw-alias-label-primary); }
@@ -227,6 +234,25 @@ export const V2_CSS = `
 .dsh-cm2-meta-warn { color:var(--dsw-alias-state-warn-primary); }
 .dsh-cm2-partial-note { margin:5px 0 0; color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.5; }
 .dsh-cm2-card-foot { display:flex; align-items:center; justify-content:flex-end; gap:10px; padding:8px 14px 12px; }
+.dsh-cm2-card-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-start; gap:6px; flex:1; }
+.dsh-cm2-mini-btn { appearance:none; display:inline-flex; align-items:center; justify-content:center; height:26px; padding:0 11px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm, 6px); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; line-height:1; font-weight:500; white-space:nowrap; cursor:pointer; transition:color 120ms ease, border-color 120ms ease, background-color 120ms ease; }
+.dsh-cm2-mini-btn:hover { color:var(--dsw-alias-label-primary); border-color:var(--dsw-alias-border-l3, var(--dsw-alias-border-l2)); background:var(--dsw-alias-interactive-bg-hover); }
+.dsh-cm2-mini-btn.is-anchored { color:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); }
+.dsh-cm2-mini-btn.is-anchored:hover { color:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); background:var(--dsw-alias-bg-layer-1); }
+.dsh-cm2-mini-btn[disabled] { opacity:.45; cursor:not-allowed; }
+.dsh-cm2-mini-btn:focus-visible { outline:var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset:2px; }
+.dsh-cm2-tip { position:relative; }
+.dsh-cm2-tip::after { content:attr(data-tip); position:absolute; left:0; bottom:calc(100% + 9px); z-index:40; width:max-content; max-width:min(280px, 72vw); padding:7px 10px; border:1px solid var(--dsw-alias-border-l2); border-radius:8px; background:var(--dsw-alias-bg-base); color:var(--dsw-alias-label-primary); font-family:inherit; font-size:11px; line-height:1.55; font-weight:400; letter-spacing:0; text-align:left; white-space:pre-line; box-shadow:0 8px 24px rgba(0,0,0,.28), 0 2px 6px rgba(0,0,0,.16); opacity:0; visibility:hidden; pointer-events:none; transform:translateY(4px); transition:opacity 140ms ease, transform 140ms ease, visibility 140ms ease; }
+.dsh-cm2-tip:hover::after, .dsh-cm2-tip:focus-visible::after { opacity:1; visibility:visible; transform:translateY(0); }
+.dsh-cm2-tip.is-tip-end::after { left:auto; right:0; }
+.dsh-cm2-tip.is-tip-bottom::after { bottom:auto; top:calc(100% + 9px); transform:translateY(-4px); }
+.dsh-cm2-tip.is-tip-bottom:hover::after, .dsh-cm2-tip.is-tip-bottom:focus-visible::after { transform:translateY(0); }
+.dsh-cm2-sync-page { width:min(560px, 100%); color:var(--dsw-alias-label-primary); }
+.dsh-cm2-sync-page h2 { margin:0 0 6px; font-size:17px; }
+.dsh-cm2-sync-targets { display:grid; gap:8px; margin:12px 0; }
+.dsh-cm2-sync-target { display:flex; align-items:flex-start; gap:8px; padding:10px 11px; border:1px solid var(--dsw-alias-border-l1); border-radius:8px; background:var(--dsw-alias-bg-layer-2); font-size:12px; line-height:1.55; }
+.dsh-cm2-sync-target input { margin-top:3px; }
+.dsh-cm2-sync-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:12px; }
 .dsh-cm2-control { flex:none; }
 .dsh-cm2-readonly { display:inline-flex; align-items:center; height:26px; border-radius:6px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-secondary); font-size:11px; padding:0 8px; white-space:nowrap; }
 .dsh-cm2-switch { box-sizing:border-box; position:relative; flex:0 0 auto; width:36px; height:20px; padding:2px; border:0; border-radius:999px; background:var(--dsw-alias-border-l3, var(--dsw-alias-border-l2)); cursor:pointer; }
@@ -237,12 +263,32 @@ export const V2_CSS = `
 .dsh-cm2-switch[aria-checked='true'] .dsh-cm2-switch-thumb { transform:translateX(16px); }
 .dsh-cm2-empty { padding:32px 12px; color:var(--dsw-alias-label-secondary); font-size:13px; line-height:1.6; text-align:center; }
 .dsh-cm2-footer { margin-top:16px; padding-top:12px; border-top:1px solid var(--dsw-alias-border-l1); color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.6; }
+.dsh-cm2-settings-card { margin:4px 0 14px; padding:15px 18px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-lg, 12px); background:var(--dsw-alias-bg-layer-2); box-shadow:var(--dsw-elevation-soft, none); transition:border-color 140ms ease, background-color 140ms ease; }
+.dsh-cm2-settings-row { display:flex; align-items:center; justify-content:space-between; gap:24px; }
+.dsh-cm2-settings-copy { min-width:0; flex:1; }
+.dsh-cm2-settings-title-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px 10px; }
+.dsh-cm2-settings-copy strong { display:block; font-size:15px; line-height:1.5; font-weight:650; color:var(--dsw-alias-label-primary); }
+.dsh-cm2-settings-badge { display:inline-flex; align-items:center; gap:5px; height:22px; padding:0 8px; border-radius:999px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font-size:11px; line-height:1; font-weight:600; white-space:nowrap; }
+.dsh-cm2-settings-badge.is-on { color:var(--dsw-alias-state-success-primary); }
+.dsh-cm2-settings-badge.is-off { color:var(--dsw-alias-state-warn-primary); }
+.dsh-cm2-settings-dot { width:6px; height:6px; border-radius:50%; background:currentColor; }
+.dsh-cm2-settings-lead { margin:6px 0 0; color:var(--dsw-alias-label-secondary); font-size:12px; line-height:1.65; font-weight:400; }
+.dsh-cm2-head-actions { display:flex; align-items:center; flex:none; gap:8px; }
+.dsh-cm2-autosync-chip { appearance:none; display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 9px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm, 6px); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; line-height:1; font-weight:500; white-space:nowrap; cursor:help; transition:color 120ms ease, border-color 120ms ease, background-color 120ms ease; }
+.dsh-cm2-autosync-chip:hover { color:var(--dsw-alias-label-primary); border-color:var(--dsw-alias-border-l3, var(--dsw-alias-border-l2)); background:var(--dsw-alias-interactive-bg-hover); }
+.dsh-cm2-autosync-chip:focus-visible { outline:var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset:2px; }
+.dsh-cm2-autosync-chip-state { display:inline-flex; align-items:center; gap:5px; font-weight:600; }
+.dsh-cm2-autosync-chip.is-on .dsh-cm2-autosync-chip-state { color:var(--dsw-alias-state-success-primary); }
+.dsh-cm2-autosync-chip.is-off .dsh-cm2-autosync-chip-state { color:var(--dsw-alias-state-warn-primary); }
+.dsh-cm2-autosync-dot { width:6px; height:6px; border-radius:50%; background:currentColor; }
+.dsh-cm2-autosync-chip-info { margin-left:1px; color:var(--dsw-alias-label-secondary); font-size:12px; line-height:1; opacity:.65; }
 .dsh-cm2-btn { display:inline-flex; align-items:center; justify-content:center; gap:4px; min-height:28px; padding:0 10px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm, 6px); background:transparent; color:var(--dsw-alias-label-primary); font-size:12px; line-height:18px; font-weight:500; }
 .dsh-cm2-btn:hover { background:var(--dsw-alias-interactive-bg-hover); }
 .dsh-cm2-btn[disabled] { opacity:.45; cursor:not-allowed; }
 .dsh-cm2-btn.primary { border-color:var(--dsw-alias-brand-primary); background:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-primary-foreground, #fff); }
 .dsh-cm2-btn.primary:hover { background:var(--dsw-alias-brand-primary); opacity:.92; }
 .dsh-cm2-btn.danger { color:var(--dsw-alias-state-error-primary); }
+.dsh-cm2-btn.is-anchored { color:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); }
 .dsh-cm2-modal-layer { position:fixed; inset:0; z-index:2147483000; display:flex; align-items:center; justify-content:center; padding:24px; background:rgba(0,0,0,.32); backdrop-filter:blur(3px); }
 .dsh-cm2-modal { width:min(980px, 100%); max-height:min(90vh, 900px); overflow:auto; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-lg, 12px); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); padding:20px 20px 16px; box-shadow:var(--dsw-elevation-overlay, var(--dsw-elevation-soft, none)); }
 .dsh-cm2-modal.is-detail { width:min(900px, 100%); }
@@ -338,9 +384,11 @@ export const V2_CSS = `
   .dsh-cm2-form-row { grid-template-columns:minmax(0,1fr) auto; }
   .dsh-cm2-form-row > input:nth-child(2) { grid-column:1; }
   .dsh-cm2-kv > div { grid-template-columns:1fr; gap:1px; }
+  .dsh-cm2-settings-card { padding:14px; }
+  .dsh-cm2-settings-row { gap:14px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .dsh-cm2-card, .dsh-cm2-switch-thumb { transition:none; }
+  .dsh-cm2-card, .dsh-cm2-switch-thumb, .dsh-cm2-tip::after { transition:none; }
 }
 @media (prefers-reduced-transparency: reduce) {
   .dsh-cm2-card { background:var(--dsw-alias-bg-layer-2); }
@@ -392,9 +440,12 @@ function readOnlyText(item) {
 
 function effectiveText(item, scopeKind) {
   if (item.controllable !== true) return readOnlyText(item)
-  const label = scopeKind === 'global' ? '全局默认' : '生效'
   const source = SOURCE_LABELS[item.effectiveSource] ?? item.effectiveSource
-  return `${label}：${item.effective === true ? '开' : '关'}（来源：${source}）`
+  const value = item.effective === true ? '开' : '关'
+  if (scopeKind === 'global') return `全局默认：${value}`
+  if (item.mode === 'pin') return `本层锚定：${value}`
+  if (item.mode === 'hold') return `跟随中（自动同步暂停）：${value}（上次同步值）`
+  return `跟随上级：${value}（来自${source}）`
 }
 
 function invocationLabel(value) {
@@ -482,8 +533,12 @@ function CapabilityBadges({ item }) {
   )
 }
 
-function CapabilityCard({ item, scopeKind, busy, onChange, onOpen }) {
+function CapabilityCard({ item, scopeKind, busy, autoSync, onChange, onOpen, onRestore, onPinCurrent, onSync }) {
   const editable = item.canEdit === true && !busy
+  const canPin = item.controllable === true && scopeKind !== 'global'
+  const canManualSync = item.controllable === true && (scopeKind === 'global' || scopeKind === 'workspace') && autoSync === false
+  const pinned = item.mode === 'pin'
+
   return (
     <article className={className('dsh-cm2-card', item.kind === 'skill' ? 'is-skill' : 'is-mcp')}>
       <button type="button" className="dsh-cm2-card-open" onClick={() => onOpen(item.key)} aria-label={`查看 ${item.name} 详情`}>
@@ -500,18 +555,40 @@ function CapabilityCard({ item, scopeKind, busy, onChange, onOpen }) {
         <div className="dsh-cm2-meta">
           <span className={item.controllable ? '' : 'dsh-cm2-meta-warn'}>{effectiveText(item, scopeKind)}</span>
           {scopeKind === 'global' && item.overrideCounts && (item.overrideCounts.workspaces > 0 || item.overrideCounts.conversations > 0)
-            ? <span>覆盖：{item.overrideCounts.workspaces} 个工作区 / {item.overrideCounts.conversations} 个对话</span>
+            ? <span>已锚定：{item.overrideCounts.workspaces} 个工作区 / {item.overrideCounts.conversations} 个对话</span>
             : null}
         </div>
         {item.enforcement === 'partial' ? <p className="dsh-cm2-partial-note">仅控制直连工具；按需加载目录、资源与服务器说明未覆盖。</p> : null}
       </button>
       <div className="dsh-cm2-card-foot">
+        <div className="dsh-cm2-card-actions">
+          {canManualSync && onSync ? (
+            <button
+              type="button"
+              className="dsh-cm2-mini-btn dsh-cm2-tip"
+              disabled={!editable}
+              data-tip="选择目标并手动同步"
+              aria-label={`${item.name} 手动同步`}
+              onClick={() => onSync(item)}
+            >同步</button>
+          ) : null}
+          {canPin ? (
+            <button
+              type="button"
+              className={className('dsh-cm2-mini-btn', 'dsh-cm2-tip', pinned ? 'is-anchored' : 'is-following')}
+              disabled={!editable}
+              data-tip={pinned ? '当前为本层锚定状态，点击恢复跟随上级' : '当前为跟随状态，点击将当前值锚定到本层'}
+              aria-label={`${item.name} ${pinned ? '已锚定，点击恢复跟随' : '跟随中，点击锚定当前值'}`}
+              onClick={() => pinned ? onRestore(item) : onPinCurrent(item)}
+            >{pinned ? '锚定' : '跟随'}</button>
+          ) : null}
+        </div>
         <div className="dsh-cm2-control">
           {item.controllable !== true
             ? <span className="dsh-cm2-readonly">只读</span>
             : (
               <Switch
-                checked={scopeKind === 'global' ? item.decision === true : item.effective === true}
+                checked={item.effective === true}
                 disabled={!editable}
                 onChange={next => onChange(item, next)}
                 label={scopeKind === 'global' ? `全局默认：${item.name}` : `${item.name} 的本级能力开关`}
@@ -537,7 +614,7 @@ function ConfigKeyList({ rows }) {
 }
 
 // ── Detail ──────────────────────────────────────────────────────────────────
-function DetailView({ kind, id, scopeKind, item, modal, busy, onChange, onEdit, onBack, onDismiss, refreshToken }) {
+function DetailView({ kind, id, scopeKind, item, modal, busy, onChange, onRestore, onPinCurrent, onEdit, onBack, onDismiss, refreshToken }) {
   const [detail, setDetail] = useState(null)
   const [targetId, setTargetId] = useState('')
   const [loading, setLoading] = useState(true)
@@ -618,10 +695,19 @@ function DetailView({ kind, id, scopeKind, item, modal, busy, onChange, onEdit, 
             <div className="dsh-cm2-action-row">
               <span>{effectiveText(item, scopeKind)}</span>
               <span className="dsh-cm2-spacer" />
+              {item.controllable === true && scopeKind !== 'global' ? (
+                <button
+                  type="button"
+                  className={className('dsh-cm2-btn', 'dsh-cm2-tip', 'is-tip-end', item.mode === 'pin' ? 'is-anchored' : 'is-following')}
+                  disabled={item.canEdit !== true || busy}
+                  data-tip={item.mode === 'pin' ? '当前为本层锚定状态，点击恢复跟随上级' : '当前为跟随状态，点击将当前值锚定到本层'}
+                  onClick={() => item.mode === 'pin' ? onRestore(item) : onPinCurrent(item)}
+                >{item.mode === 'pin' ? '锚定' : '跟随'}</button>
+              ) : null}
               {item.controllable === true
                 ? (
                   <Switch
-                    checked={scopeKind === 'global' ? item.decision === true : item.effective === true}
+                    checked={item.effective === true}
                     disabled={item.canEdit !== true || busy}
                     onChange={next => onChange(item, next)}
                     label={scopeKind === 'global' ? `全局默认：${item.name}` : `${item.name} 的本级能力开关`}
@@ -764,6 +850,99 @@ function mcpRowStateLabel(state) {
   if (state === 'off') return '已停用'
   if (state === 'failed') return '启用但未启动'
   return '状态未知'
+}
+
+// ── Manual synchronization ──────────────────────────────────────────────────
+function SyncView({ kind, id, item, data, onBack, onSynced }) {
+  const [targets, setTargets] = useState([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [result, setResult] = useState(null)
+  const options = kind === 'global'
+    ? [
+        { id: 'workspaces', label: '所有工作区', desc: '只处理工作区层；不会直接修改任何对话。' },
+        { id: 'conversations', label: '所有会话', desc: '只处理可独立设置的普通对话，不包含子代理或 side 子会话。' },
+      ]
+    : [{ id: 'conversations', label: '本工作区所有对话', desc: '只处理属于本工作区的普通对话。' }]
+
+  const toggle = idValue => {
+    setResult(null)
+    setTargets(current => current.includes(idValue) ? current.filter(value => value !== idValue) : [...current, idValue])
+  }
+
+  async function run(mode) {
+    if (busy) return
+    if (targets.length === 0) {
+      setError('请至少选择一个同步目标。')
+      return
+    }
+    if (mode === 'force') {
+      const confirmed = window.confirm('强制同步会把目标范围内的全部项改为本次同步值的暂停快照，并清除其中的本层锚定。以后重新开启自动同步时，这些项可能再次跟随上级变化。确定继续吗？')
+      if (!confirmed) return
+    }
+    setBusy(true)
+    setError('')
+    setResult(null)
+    try {
+      const next = await syncCapability(kind, id, item.key, mode, targets, data.scope.revision)
+      setResult(next)
+      notifyPolicyChanged()
+      await onSynced(next)
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+      if (nextError?.status === 409 || nextError?.status === 404) {
+        notifyPolicyChanged()
+        await onSynced(null)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="dsh-cm2-sync-page">
+      <div className="dsh-cm2-action-row" style={{ marginBottom: 10 }}>
+        <button type="button" className="dsh-cm2-btn" onClick={onBack}>← 返回列表</button>
+      </div>
+      <h2>手动同步：{item.name}</h2>
+      <div className="dsh-cm2-detail-sub">
+        {kind === 'global' ? '全局' : '本工作区'}当前值：{item.effective === true ? '开' : '关'} · 自动同步已关闭
+      </div>
+      <div className="dsh-cm2-sync-targets" role="group" aria-label="选择手动同步目标">
+        {options.map(option => (
+          <label className="dsh-cm2-sync-target" key={option.id}>
+            <input type="checkbox" checked={targets.includes(option.id)} disabled={busy} onChange={() => toggle(option.id)} />
+            <span><strong>{option.label}</strong><br />{option.desc}</span>
+          </label>
+        ))}
+      </div>
+      {error ? <div className="dsh-cm2-notice is-error" role="alert">{error}</div> : null}
+      {result?.summary ? (
+        <div className="dsh-cm2-notice" role="status">
+          结果：更新 {result.summary.updated}，清除锚定 {result.summary.clearedPin}，保持不变 {result.summary.unchanged}，跳过已锚定 {result.summary.skippedPin}，冲突 {result.summary.conflict}，失败 {result.summary.failed}。
+          {result.partial ? ' 有目标未完成，请检查后重试。' : ''}
+        </div>
+      ) : null}
+      <div className="dsh-cm2-sync-actions">
+        <button
+          type="button"
+          className="dsh-cm2-btn dsh-cm2-tip"
+          disabled={busy || targets.length === 0}
+          data-tip={item.kind === 'skill' ? '仅同步所有未锚定的 Skill 开关' : '仅同步所有未锚定的 MCP 开关'}
+          onClick={() => { void run('sync') }}
+        >{busy ? '正在处理…' : '同步'}</button>
+        <button
+          type="button"
+          className="dsh-cm2-btn dsh-cm2-tip"
+          disabled={busy || targets.length === 0}
+          data-tip={item.kind === 'skill' ? '强制同步所有 Skill 的开关' : '强制同步所有 MCP 的开关'}
+          onClick={() => { void run('force') }}
+        >强制同步</button>
+        <span className="dsh-cm2-spacer" />
+        <button type="button" className="dsh-cm2-btn" disabled={busy} onClick={onBack}>返回列表</button>
+      </div>
+    </div>
+  )
 }
 
 // ── Editor ──────────────────────────────────────────────────────────────────
@@ -1311,12 +1490,22 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
     const onStorage = event => {
-      if (event.key !== HIDE_READONLY_KEY) return
-      hideReadOnlyPreference = event.newValue === '1'
-      for (const listener of [...hideReadOnlyListeners]) listener()
+      if (event.key === POLICY_EPOCH_KEY) {
+        void load(true)
+        return
+      }
+      if (event.key === HIDE_READONLY_KEY) {
+        hideReadOnlyPreference = event.newValue === '1'
+        for (const listener of [...hideReadOnlyListeners]) listener()
+      }
     }
+    const onPolicy = () => { void load(true) }
     window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
+    window.addEventListener(POLICY_EVENT, onPolicy)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener(POLICY_EVENT, onPolicy)
+    }
   }, [])
 
   const visibleItems = useMemo(() => {
@@ -1341,10 +1530,8 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
     })
   }, [visibleItems, filter, query])
 
-  const change = async (item, nextValue) => {
+  const applyDecision = async (item, value) => {
     if (busyKey !== '') return
-    const canClearInherited = item.decision !== null && item.decision !== undefined
-    const value = kind !== 'global' && canClearInherited && nextValue !== null && nextValue === item.inheritValue ? null : nextValue
     setBusyKey(item.key)
     setMutationError('')
     try {
@@ -1358,6 +1545,10 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
       setBusyKey('')
     }
   }
+
+  const change = (item, nextValue) => applyDecision(item, nextValue)
+  const restoreFollow = item => applyDecision(item, null)
+  const pinCurrent = item => applyDecision(item, item.effective === true)
 
   const resetPolicy = async () => {
     const confirmed = window.confirm('当前作用域的策略文件损坏。重置只会清空这个作用域的策略记录，不会修改 Skill 文件或 MCP 配置。继续吗？')
@@ -1474,12 +1665,12 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
   if (!data) return null
 
   const subtitle = kind === 'global'
-    ? '全局默认值。上一级是下一级的默认设置，下级可以单独覆盖。'
+    ? '全局默认值。自动同步只更新未锚定的下级；已锚定的项由本层决定。'
     : kind === 'workspace'
-      ? `${data.scope.title} · 只影响本工作区，对话可以单独覆盖`
+      ? `${data.scope.title} · 本工作区可锚定自己的值，也可以跟随全局`
       : data.scope.readOnly
         ? '子代理或 side 子会话跟随父对话，不单独设置'
-        : '只影响本对话，不改变工作区或全局'
+        : '只影响本对话；跟随关系由自动同步设置决定'
   const hasPartialMcp = data.items.some(item => item.kind === 'mcp' && item.enforcement === 'partial')
   const hasReadOnly = !hideReadOnly && data.items.some(item => item.controllable !== true)
   const ownPolicyScope = kind === 'global' ? 'global' : kind === 'workspace' ? 'workspace' : 'conversation'
@@ -1487,6 +1678,11 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
     && data.scope.degradedCode === 'policy-corrupt'
     && data.scope.degradedScope === ownPolicyScope
     && data.scope.readOnly !== true
+  const autoEnabled = data.autoSync !== false
+  const autoEffect = autoEnabled
+    ? '未锚定项自动跟随上级，已锚定项保持不变。'
+    : '未锚定项保留当前值，可在上级卡片点击“同步”。'
+  const autoSettingTip = `修改位置：插件 → 能力管理 → 设置\n${autoEffect}`
 
   const board = (
     <div className="dsh-cm2-scope">
@@ -1495,7 +1691,22 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
           <h1 className="dsh-cm2-title">{heading}</h1>
           <p className="dsh-cm2-subtitle">{subtitle}</p>
         </div>
-        {onClose ? <button type="button" className="dsh-cm2-close" onClick={onClose}>关闭</button> : null}
+        <div className="dsh-cm2-head-actions">
+          <span
+            className={className('dsh-cm2-autosync-chip', 'dsh-cm2-tip', 'is-tip-bottom', 'is-tip-end', autoEnabled ? 'is-on' : 'is-off')}
+            tabIndex={0}
+            role="note"
+            aria-label={`自动同步${autoEnabled ? '已开启' : '已关闭'}。${autoEffect}修改位置：插件 → 能力管理 → 设置`}
+            data-tip={autoSettingTip}
+          >
+            <span>自动同步</span>
+            <span className="dsh-cm2-autosync-chip-state">
+              <span className="dsh-cm2-autosync-dot" aria-hidden="true" />{autoEnabled ? '已开启' : '已关闭'}
+            </span>
+            <span className="dsh-cm2-autosync-chip-info" aria-hidden="true">ⓘ</span>
+          </span>
+          {onClose ? <button type="button" className="dsh-cm2-close" onClick={onClose}>关闭</button> : null}
+        </div>
       </div>
       {data.scope.readOnly ? <div className="dsh-cm2-notice">当前视图跟随父对话；这里只显示实际生效结果，不能单独修改。</div> : null}
       {data.scope.degraded ? (
@@ -1517,7 +1728,7 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
             <button key={value} type="button" role="tab" aria-selected={filter === value} className={className('dsh-cm2-tab', filter === value ? 'is-active' : '')} onClick={() => setFilter(value)}>{label}</button>
           ))}
         </div>
-        <div className="dsh-cm2-pref" title="隐藏所有只读能力；三个设置面板保持同步">
+        <div className="dsh-cm2-pref dsh-cm2-tip is-tip-end" data-tip="隐藏所有只读能力；三个设置面板保持同步">
           <span>隐藏只读</span>
           <Switch checked={hideReadOnly} onChange={setHideReadOnlyPreference} label="隐藏只读能力" />
         </div>
@@ -1533,13 +1744,24 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
             <h2 className="dsh-cm2-section-title">{group === 'skill' ? 'Skill' : 'MCP'}<span className="dsh-cm2-count">{list.length}</span></h2>
             <div className="dsh-cm2-grid">
               {list.map(item => (
-                <CapabilityCard key={item.key} item={item} scopeKind={kind} busy={busyKey === item.key} onChange={(nextItem, value) => { void change(nextItem, value) }} onOpen={key => { setEditorDirty(false); setView({ type: 'detail', key }) }} />
+                <CapabilityCard
+                  key={item.key}
+                  item={item}
+                  scopeKind={kind}
+                  busy={busyKey === item.key}
+                  autoSync={data.autoSync}
+                  onChange={(nextItem, value) => { void change(nextItem, value) }}
+                  onRestore={nextItem => { void restoreFollow(nextItem) }}
+                  onPinCurrent={nextItem => { void pinCurrent(nextItem) }}
+                  onSync={nextItem => setView({ type: 'sync', key: nextItem.key })}
+                  onOpen={key => { setEditorDirty(false); setView({ type: 'detail', key }) }}
+                />
               ))}
             </div>
           </section>
         )
       })}
-      <div className="dsh-cm2-footer">可用性开关只写入当前作用域，不会改写 Skill 文件、MCP 配置、授权或运行状态。内容／配置只有在编辑窗中显式保存才会变化。</div>
+      <div className="dsh-cm2-footer">主开关与“锚定/跟随”按钮控制当前层；“锚定”后本级值不再随上级变化，“跟随”则采用上级状态（自动同步暂停时保留上次同步值）。可用性策略不会改写 Skill 文件、MCP 配置、授权或运行状态；内容／配置只有在编辑窗中显式保存才会变化。</div>
     </div>
   )
 
@@ -1555,6 +1777,8 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
           modal={modal}
           busy={busyKey === currentItem.key}
           onChange={(nextItem, value) => { void change(nextItem, value) }}
+          onRestore={nextItem => { void restoreFollow(nextItem) }}
+          onPinCurrent={nextItem => { void pinCurrent(nextItem) }}
           onEdit={target => { setEditorDirty(false); setView({ type: 'edit', key: currentItem.key, targetId: target }) }}
           onBack={() => setView({ type: 'list' })}
           onDismiss={() => { if (modal && onClose) onClose(); else setView({ type: 'list' }) }}
@@ -1563,6 +1787,21 @@ export function ScopePanel({ kind, id, heading = '能力管理', onClose, modal 
       )
       : (
         <div><button type="button" className="dsh-cm2-btn" onClick={() => setView({ type: 'list' })}>← 返回列表</button><div className="dsh-cm2-notice">能力已不在当前清单中。</div></div>
+      )
+  } else if (view.type === 'sync') {
+    detailNode = currentItem && data.autoSync === false
+      ? (
+        <SyncView
+          kind={kind}
+          id={id}
+          item={currentItem}
+          data={data}
+          onBack={() => setView({ type: 'list' })}
+          onSynced={async () => { await load(true) }}
+        />
+      )
+      : (
+        <div><button type="button" className="dsh-cm2-btn" onClick={() => setView({ type: 'list' })}>← 返回列表</button><div className="dsh-cm2-notice">当前不能手动同步：请先在插件设置中关闭自动同步。</div></div>
       )
   } else if (view.type === 'edit') {
     detailNode = currentItem
@@ -1622,6 +1861,104 @@ export function V2OverlayHost() {
   )
 }
 
+// ── Plugin settings page ────────────────────────────────────────────────────
+export function CapabilitySettingsCard({ getForms }) {
+  const [snapshot, setSnapshot] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const formRef = useRef(null)
+
+  useEffect(() => {
+    let disposed = false
+    let unsubscribe
+    let timer
+    const bind = () => {
+      if (disposed) return
+      let form
+      try {
+        form = getForms?.()?.get?.('capability-manager')
+      } catch (nextError) {
+        if (!disposed) setError(nextError instanceof Error ? nextError.message : String(nextError))
+      }
+      if (!form || typeof form.getSnapshot !== 'function') {
+        timer = setTimeout(bind, 300)
+        return
+      }
+      formRef.current = form
+      const adopt = () => {
+        if (disposed) return
+        try {
+          setSnapshot(form.getSnapshot())
+          setError('')
+        } catch (nextError) {
+          setError(nextError instanceof Error ? nextError.message : String(nextError))
+        }
+      }
+      try {
+        unsubscribe = form.subscribe?.(adopt)
+        adopt()
+      } catch (nextError) {
+        setError(nextError instanceof Error ? nextError.message : String(nextError))
+      }
+    }
+    bind()
+    return () => {
+      disposed = true
+      if (timer) clearTimeout(timer)
+      try { unsubscribe?.() } catch {}
+    }
+  }, [getForms])
+
+  const ready = snapshot?.status === 'ready'
+  const checked = ready ? snapshot.value?.autoSync !== false : true
+  const writable = ready && snapshot.writable === true
+
+  async function toggle(next) {
+    if (busy || !writable || !formRef.current) return
+    setBusy(true)
+    setError('')
+    try {
+      const accepted = await formRef.current.set('autoSync', next)
+      if (accepted === false) throw new Error('设置未被接受')
+      try {
+        setSnapshot(formRef.current.getSnapshot())
+      } catch {}
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const statusText = busy
+    ? '正在切换…'
+    : ready
+      ? (checked ? '已开启' : '已关闭')
+      : '正在读取…'
+
+  return (
+    <div className={className('dsh-cm2-scope', 'dsh-cm2-settings-card', checked ? 'is-on' : 'is-off')}>
+      <div className="dsh-cm2-settings-row">
+        <div className="dsh-cm2-settings-copy">
+          <div className="dsh-cm2-settings-title-row">
+            <strong>自动同步</strong>
+            <span className={className('dsh-cm2-settings-badge', checked ? 'is-on' : 'is-off')} aria-live="polite">
+              <span className="dsh-cm2-settings-dot" aria-hidden="true" />{statusText}
+            </span>
+          </div>
+          <p className="dsh-cm2-settings-lead" aria-live="polite">
+            {checked
+              ? '未锚定的下级会自动跟随上级，已锚定的项保持不变。'
+              : '自动更新已暂停，未锚定的下级保留当前值；可用“同步”手动同步 Skill。'}
+          </p>
+        </div>
+        <Switch checked={checked} disabled={!writable || busy} onChange={next => { void toggle(next) }} label="自动同步到下级" />
+      </div>
+      {error ? <div className="dsh-cm2-inline-error" role="alert">{error}</div> : null}
+    </div>
+  )
+}
+
 export function V2ConversationButton({ sessionId }) {
   const state = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot, getOverlaySnapshot)
   const active = state?.kind === 'session' && state.id === sessionId
@@ -1637,11 +1974,11 @@ export function V2ConversationButton({ sessionId }) {
   return (
     <button
       type="button"
-      className="dsh-cm2-entry"
+      className="dsh-cm2-entry dsh-cm2-tip is-tip-bottom is-tip-end"
       aria-haspopup="dialog"
       aria-expanded={active}
       aria-label="打开本对话能力管理"
-      title="打开本对话能力管理"
+      data-tip="打开本对话能力管理"
       onClick={() => {
         if (active) { closeOverlay(); return }
         openOverlay({ kind: 'session', id: sessionId })
